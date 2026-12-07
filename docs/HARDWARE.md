@@ -1,0 +1,157 @@
+# NEEO Hardware & Brain↔Remote Protocol
+
+These findings come from a rooted Brain (firmware `0.53.9-20180424-02ae61b`, SSH as `neeo`) and from static analysis of the remote ("TR2") firmware images stored on the Brain in `/opt/tr2/`. Analysis date: 2026‑12‑06.
+
+To reproduce, copy the firmware files into `re/` (gitignored, because the files are proprietary):
+
+```bash
+ssh neeo@<brain> 'cd / && tar czf - opt/tr2 opt/cp6 opt/scripts var/opt/neeo/tools etc/profile.d/neeoenv.sh' | tar xzf - -C re/brain
+```
+
+---
+
+## 1. Brain ("CP6")
+
+| Item | Value | Source |
+|---|---|---|
+| SoC | Allwinner **A20** (sun7i), dual Cortex‑A7, 1 GB RAM | `/proc/cpuinfo` |
+| Board | DT model `NEEO Brain CP6`, based on `olimex,a20-olinuxino-micro` | `/proc/device-tree` |
+| Storage | 4 GB eMMC: p1 `/boot` (ext2, ro), p2 `/` (ext2, ro), p3 `/steady` (persistent config), p5 `/var`, p6 `/update` | `/proc/partitions` |
+| OS | Arch Linux ARM, kernel 4.1.0, systemd 238, Node 8.11.2 | |
+| Wi‑Fi | Realtek **RTL8723BU** (USB), `wlan0` / `wlan1` | `NEEO_WLAN_RF_INFO=/proc/net/rtl8723bu/...` |
+| 802.15.4 radio | NXP **JN5168** on `/dev/ttyS2` @ 500 000 baud (SLIP), debug UART `/dev/ttyS3`, reset GPIO 130 | `/etc/profile.d/neeoenv.sh` |
+| Z‑Wave | Sigma **ZW050x** on `/dev/ttyS1` (EU/US/ANZ firmware hex files in `/opt/zwave`) | |
+| Other | IR blaster ("pro" GPIO 203), BlueZ 5.49, touch button GPIO 239, HW revision GPIOs 192‑196 | |
+
+### Processes and ports
+
+| Process | Port(s) | Role |
+|---|---|---|
+| `nginx` | 3000 (public API), 3200 (web UIs), 3443, 3243 | Reverse proxy for the services below |
+| `node /opt/cp6/cp6.js` | 3001 (HTTP), **UDP 3201** (IPv4), **UDP 3901** (IPv6 CoAP) | Main Brain logic, including all TR2 (remote) communication |
+| `node /opt/deviceadapter` | 3002, 3500, UDP 1905 | Device drivers, SDK |
+| `node /opt/directoryadapter` | 3003 | Directory browsing (lists) |
+| `node /opt/imageservice` | 3004 | Image resizing and cache |
+| `node /opt/homekit` | 3005, 9500‑9508, 51826 | HomeKit bridge |
+| `java` (ProSyst OSGi) | 80 (localhost), 8081 | Z‑Wave stack |
+| `border-router.native` | creates `tun0` | 6LoWPAN border router |
+
+### 6LoWPAN border router
+
+The systemd unit `neeo-sixlowpanrouter.service` runs `/var/opt/neeo/tools/misc/6lowpand.sh`. That script resets the JN5168 through GPIO, then starts:
+
+```
+./border-router.native -s /dev/ttyS2 -a /var/opt/neeo/nbr-rest.json -B 500000 \
+    -k /steady/neeo/system/airkey.cache fdXX:XXXX:XXXX::1/64
+```
+
+* `border-router.native` is a **Contiki** native border router. It contains the `slip_*`, `rpl_*`, `sicslowpan_*` and `http_contiki` symbols. It creates `tun0` with a ULA prefix derived from `sha1(eth0 MAC)`. On this unit the prefix is `fdf0:1749:39ca::/64`.
+* `/opt/tr2/jn5168-cp6.bin` is the slip‑radio firmware for the JN5168. It uses AES‑128 link security and picks its channel to avoid the Wi‑Fi channel (`set_best_channel_from_wifi`).
+* The **airkey** in `/steady/neeo/system/airkey.cache` is the 802.15.4 network key. It is unique per Brain and per project.
+* The border router exposes a small REST server on the JN side, at `http://[<nbr_web_server>]:8080`. cp6 uses it to send the airkey, read the RPL routing table (which gives the remote's IPv6 address), and set the LED (`POST /blink mode=white`).
+
+---
+
+## 2. Remote ("TR2")
+
+### Firmware images (`/opt/tr2`)
+
+| File | Version | Load address | Notes |
+|---|---|---|---|
+| `bootloader_release.bin` | 1.1.2 | `0x08000000` | Draws "NEEO Bootloader", checks CRCs, flashes images from serial flash |
+| `recovery_release.bin` | 1.1.14 | `0x08060000` | Minimal Wi‑Fi firmware that downloads `neeo_release.bin` |
+| `neeo_release.bin` | 0.53.8 (commit `d91faab1`, built 1 Feb 2019) | `0x080E0000` | Main application |
+| `neeo.xml` | | | Version manifest with CRCs. The remote fetches it as `/tr2firmware/neeo.xml` |
+
+Image header, 12 bytes, little-endian: `u32 crc`, `u32 length`, `u8 major, u8 minor, u8 patch, u8 0`. A minimal Cortex‑M vector table follows (SP = `0x20030000`, then the reset vector). To load `neeo_release.bin` in a disassembler, map file offset 0 to `0x080E0000`. The app reset handler is at `0x0814448C` (Thumb).
+
+**Integrity checks (verified with Ghidra and against all three images):**
+
+* **Header CRC** = POSIX **`cksum`** of the `length` bytes after the header. That is CRC‑32/CKSUM: polynomial `0x04C11DB7`, MSB‑first, initial value 0, the length mixed in byte by byte, final inversion. The bootloader routine is at `0x0800CC18` (byte loop `0x0800CBD4`, length/finalize step `0x0800CBF8`) and is called from the image check at `0x08006DC4`. You can reproduce it with `tail -c +13 img.bin | cksum`.
+* **The image check also rejects** a version of `0.0.0` or `0xFFFFFF` (erased), and clamps `length` to the end of flash (`0x08200000`).
+* **The `neeo.xml` `<crc>`/`<rcrc>`/`<bcrc>` values** = `cksum` of the *whole* `.bin` file, header included. All three match.
+* **No signature.** The bootloader, recovery and app contain no crypto code.
+* **Developer mode** (`0x08006BDC`): the bootloader prints "DEVELOPER MODE, CRCs WILL NOT BE CHECKED!" and skips the CRC check when the app slot's header CRC and length are both `0xFFFFFFFF` (erased) but the first vector word is not. That is the state after flashing a bare app over SWD, so this mode only matters with a debugger attached.
+
+### Hardware, inferred from the firmware
+
+| Component | Identification | Evidence |
+|---|---|---|
+| MCU | **STM32F427/437‑class** Cortex‑M4F, 2 MB flash, 192 KB SRAM + CCM, DMA2D, FMC, no LTDC | Flash map, SP `0x20030000`, DMA2D/FMC/CCM register literals, `cyg_stm32_*` symbols, "STM32 Internal Flash" |
+| RTOS | **eCos** (`Cyg_*`, `CYGNUM_HAL_*`), uSTL, tinyxml2, libpng, zlib | strings |
+| GUI | Antmicro GUI lib (`antmicro-gui-lib/guilib`) renders `gui_xml` natively | strings |
+| Display | Parallel LCD on the FMC (bank `0x6000_0000`/`0x6C00_0000`), external SDRAM at `0xC000_0000`/`0xD000_0000`, 480 px wide | FMC literals, header x‑coordinates up to 439+30 |
+| Wi‑Fi | **TI CC3100** SimpleLink network processor over UART/SPI. The TCP/IP stack and mDNS run on the CC3100. | `cc3100_*`, "CC3100 version: CHIP…" |
+| 802.15.4 | **NXP JN5168** on a UART. Its firmware (`jn516x-tr2.bin`) is embedded in the app as `/rom/jn.bin.gz` and flashed on update. | `send_to_jn5168`, "JN successfully updated" |
+| Serial flash | 16 MB SPI NOR (`/dev/flash/0/0,0xFF0000`) with **JFFS2**. Holds `/flash/appconfig.xml`, the image cache and staged firmware images. | strings |
+| Touch | Capacitive touch panel (I²C; controller not named) | "Init Touch Panel…", `RawTouchPoint` |
+| Accelerometer | ST **LIS2DH** (wake on lift) | "LIS2DH not detected!" |
+| Light sensors | 2× ambient light sensors ("ALS1", "ALS2") | strings |
+| GPIO expander | TI **TCA6424** | "TCA6424 not detected!" |
+| Battery | Fuel gauge (bq27xxx‑style "Design Energy / Taper Rate / GPOUT") and a charger. A dock detect turns the LCD off when docked. | strings |
+| Camera | **NanEye** micro camera plus a small FPGA (`/rom/Naneye_top_bitmap.bin.gz`). Probably for the planned palm recognition, which never shipped. | "Init Camera…", "Init fpga failed" |
+| Keys | 14 hardware keys scanned by a keypad thread (codes in `gui_xml` `<keypadMapping>`) | `keypad.tpl.xml` |
+| Hidden boot modes | VOLUP+BACK → FCC test mode. BACK held at boot → pairing (FTUE). | strings |
+
+---
+
+## 3. Brain ↔ Remote protocol
+
+The remote has **two links**. Wi‑Fi (CC3100) carries bulk data. 6LoWPAN, called "NEEOlink" (JN5168), is low‑power and is used for pairing, wake‑up and push notifications.
+
+### 3.1 Pairing / "zeroconf" (over 6LoWPAN)
+
+1. The remote's JN5168 scans for a Brain ("SixLowPan scan … found desired brain") and joins its PAN using the airkey. The appConfig string format is `"[IPv6] [AIRKEY] [CHANNEL]"`.
+2. The remote requests `GET /projects/home/tr2/zero_conf_xml?a` over CoAP to `[fdXX::1]:3901`.
+3. The Brain replies (`zeroconf.tpl.xml`):
+   ```xml
+   <c><w><s>SSID</s><p>WIFI-PASSWORD</p></w>
+      <x>projects/home/tr2/gui_xml</x><d>projects/home/tr2/guidata_xml</d>
+      <b>BRAIN-IPv4</b><r>EU</r></c>
+   ```
+   This is how the remote learns the Wi‑Fi credentials and the Brain IP. `overrideBrainHost` only rewrites `<b>`.
+4. The remote stores everything in `/flash/appconfig.xml` on its serial flash. Stored keys: `WIFI_SSID`, `WIFI_PASSWORD`, `WIFI_REGION`, `URL_GUI_XML`, `URL_GUI_DATA_XML`, `BRAIN_PROJECT_KEY`, `BRAIN_HOSTNAME`, `BRAIN_IPV4`, `BRAIN_IPV6`, `SIXLOWPAN_ENABLE`, `POWER_SLEEP_TIMEOUT`, `POWER_LCD_OFF_DOCK`.
+
+### 3.2 Reconnect over Wi‑Fi (no 6LoWPAN needed)
+
+* The remote pings `BRAIN_IPV4` and calls `GET /projects/checkAirkey?airkey=<hex>`. The Brain answers `OK` when `xxhash64(project.airkey, seed 42)` matches; otherwise it answers `NOT_THE_BRAIN_YOU_ARE_LOOKING_FOR`. **An emulator just answers `OK`.**
+* If the IP is unreachable, the remote resolves `BRAIN_HOSTNAME` (`NEEO-xxxxxxxx.local`) via **mDNS on the CC3100**. If that also fails, it asks for zeroconf again over 6LoWPAN.
+* It loads `gui_xml` and `guidata_xml` over HTTP on port 3000.
+
+### 3.3 Commands from the remote
+
+The GUI actions `TriggerAction('<id>')` and `ActivateScenario(…)` resolve to a short URL (`/shorturl/<id>`). `CommandDispatcher` sends it over one of three transports:
+
+| Transport | Brain endpoint | Format |
+|---|---|---|
+| Wi‑Fi, UDP | `udp4 :3201` | Datagram containing the URL string as UTF‑8. Fire‑and‑forget. |
+| Wi‑Fi, HTTP | `GET :3000/shorturl/<id>` | Used when a response is needed |
+| 6LoWPAN, CoAP | `udp6 [fdXX::1]:3901` | CoAP request with the short URL as the path. A trailing `?a` means "answer wanted"; without it the Brain sends no response. Responses must be ≤ 64 KB. The Brain deduplicates by CoAP message ID. |
+
+On the Brain, both paths go through `expandRequestUrl()`, which maps the short URL to the long REST URL, and then through a local HTTP call to cp6.
+
+### 3.4 Push from Brain to remote (6LoWPAN only)
+
+* Request: CoAP `POST coap://[<remote-ipv6>]:5683/update`, non‑confirmable.
+* Payload: **zlib deflate** of ASCII XML, at most **980 bytes** after compression.
+  * `<updateGui/>` tells the remote to reload `gui_xml` (project changed).
+  * `<update>…</update>` is a gui‑data delta. It can carry `<version>`, `<screenContent>` and `<pushAction actionID callback/>`.
+* The Brain learns the remote's IPv6 from the source address of incoming CoAP requests and from the border router's RPL routing table, refreshed every 5 minutes.
+* No Wi‑Fi push listener was found in the firmware (inferred, not verified). Over Wi‑Fi the remote appears to only pull (`RequestGuiDataUpdate`).
+
+### 3.5 Other remote → Brain calls
+
+* `/tr2firmware/neeo.xml` and `/1c5e…/neeo_release.bin` (and the recovery and bootloader images): firmware integrity checks and updates.
+* `/guilogger/tr2/{info,error,exception}`: log upload. Query parameters `appversion`, `recversion`, `blversion`, `hwversion` and the serial number.
+* `/neeoremote/{neeolink,enableneeolink,disableneeolink}`: set the `neeolink` attribute in `<appConfig>`, which controls whether commands go over 6LoWPAN.
+
+---
+
+## 4. Implications for a Home Assistant integration
+
+1. **The Wi‑Fi path is fully emulatable** once the remote has been paired. It needs HTTP :3000 (`gui_xml`, `guidata_xml`, `shorturl`, `checkAirkey` → `OK`), UDP :3201 and the mDNS hostname. Home Assistant (or this Bun server) can serve all of it, with `neeolink="false"` in `appConfig`.
+2. **Pairing and live push need 802.15.4.** Without a 6LoWPAN radio, a new remote cannot get Wi‑Fi credentials, and screens only refresh when the remote pulls. There are three options:
+   * **Keep the Brain as a radio bridge only.** Disable cp6 and run a tiny CoAP :3901 → HA forwarder plus a push sender on the Brain. The border router and `tun0` keep working unchanged. This is the least effort.
+   * **Pair once with the Brain, then retire it.** This works if pull‑only updates are acceptable, but re‑pairing needs the Brain again.
+   * **Replace the radio.** Use an 802.15.4 USB stick (for example nRF52840 with Contiki‑NG slip‑radio) and the same airkey/channel. This is feasible but needs the JN5168 link layer and security details, which are still to be reverse‑engineered (`jn5168-cp6.bin`, `/rom/jn.bin.gz`).
+3. **Custom remote firmware is feasible.** There is no signature, only a `cksum` CRC (see section 2), and the remote fetches images from the server it is paired with (`/tr2firmware/neeo.xml` plus `.bin` files). A patched `neeo_release.bin` with a recomputed header CRC and manifest CRC would be accepted. Patch only the app image: if the app's CRC fails, the bootloader falls back to the recovery image, which can download a good app again. Never replace the bootloader without SWD access, because a bad bootloader bricks the remote.
