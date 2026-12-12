@@ -102,3 +102,29 @@ Using the `dns-sd` output, we mapped the exact values into our `bonjour.publish`
   - `hon`: The hostname without the `.local` suffix (e.g., `NEEO-f0174939`).
 
 If the remote is on the same Wi-Fi but doesn't find your custom Brain, verify that your `TXT` records and `/systeminfo` output match perfectly.
+
+## CoAP bridge (phase-0b spike, branch `spike/coap-bridge`)
+
+The remote talks CoAP over 6LoWPAN to `[<prefix>::1]:3901` on the Brain and the Brain pushes `POST /update` to the remote on port 5683 (`docs/HARDWARE.md` §3). To serve this from the machine running `server.ts` without any IPv6 route into the 6LoWPAN prefix, a small relay on the Brain tunnels the datagrams over IPv4 UDP (`tests/live/spike-relay.*` in `neeo-brain-image`).
+
+* `src/coap.ts`: CoAP codec (header, token, options, payload marker) and message-ID dedup.
+* `src/relay-frame.ts`: the relay framing (`type | addrLen | addr | port | payload`).
+* `src/coap-bridge.ts`: the protocol engine (CON gets a piggybacked ACK, NON gets a NON reply, `?a` means the remote wants a body, duplicates get the cached reply), `RelayLink` (Bun UDP socket, push sender) and `upstreamHandler`. The handler proxies read-only `projects/home/tr2/*` GETs to the stock Brain and only logs everything else (commands are never executed).
+* `server.ts`: with `COAP_RELAY_HOST` set (`COAP_RELAY_PORT` default 3904, `COAP_LISTEN_PORT` default 3902) it starts the link. `NEEO_MDNS=0` turns off the zeroconf announcement. `GET /debug/wake[?remote=<ipv6>&xml=<xml>]` pushes `<updateGui/>` (deflated, as cp6 does) to the remote, `GET /debug/coap` shows the recent CoAP log, `GET /debug/coap?ping=1` round-trips to the relay.
+
+```bash
+bun test
+NEEO_MDNS=0 COAP_RELAY_HOST=<brain-lan-ip> bun server.ts   # then: bash tests/live/spike-relay.sh up
+```
+
+### Direct CoAP :3901 server (final design)
+
+With the Brain image (`neeo-brain-image/net/`), the Brain DNATs `[<prefix>::1]:3901` through WireGuard to the Home Assistant host without SNAT, so this server sees the remote's real address and can push back. No relay is involved.
+
+* `src/coap-server.ts`: `CoapServer` (UDP6 socket on `COAP_LISTEN_ADDR`:`COAP_LISTEN_PORT`, default 3901), `RemoteRegistry` (remotes learned from request sources), `pushUpdate(remote, xml)` / `pushAll(xml)`.
+* `src/coap-bridge.ts`: `CoapEngine`: CON gets a piggybacked ACK, a NON is acked as cp6 does (`nonReply: "non"` for a NON reply), dedup by (peer endpoint, message ID) with cached replies, `?a` answer rule, 65535-byte response limit (5.00 above).
+* `src/coap-handlers.ts`: `ShortUrlTable`, `answerForTr2` (whitespace between tags removed, JSON keys abbreviated via a table that is still empty, ASCII transliteration), `createCoapHandler` (HTTP host by first path segment, 4.04 on failure) and the `onCommand` hook where NEEOlink commands go to Home Assistant.
+* `src/coap-push.ts`: push = NON POST `/update`, zlib, at most 980 bytes compressed; 3 tries (1 s, 2 s, 4 s) with the same message ID, the remote's empty NON 2.05 counts as the ack.
+* `src/airkey.ts`: `GET /projects/checkAirkey?airkey=` (OK / `NOT_THE_BRAIN_YOU_ARE_LOOKING_FOR`). Without `NEEO_AIRKEY` it always answers OK. The encoding the remote sends is not verified yet (see the TODO in the file).
+* `server.ts`: `COAP_LISTEN_ADDR`, `COAP_LISTEN_PORT`, `COAP_HTTP_HOST` (default `http://127.0.0.1:3000`), `COAP_SHORTURLS` (JSON file), `NEEO_AIRKEY`. `GET /debug/wake[?remote=&xml=]` and `GET /debug/coap` work for both modes.
+* `src/zeroconf.ts`: `zero_conf_xml`, the pairing answer with the Wi-Fi credentials (the stock nginx only serves it to 127.0.0.1). Set `NEEO_ZEROCONF` to a JSON file `{"ssid", "password", "brainIpv4", "region"}` kept out of git; it works in both modes and renders byte for byte like cp6. Tested with a reset remote on 2026-12-12 (gate G0b). Note: the remote sends `?a` inside the last Uri-Path segment, which `requestTarget` splits off.
