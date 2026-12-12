@@ -97,7 +97,7 @@ Image header, 12 bytes, little-endian: `u32 crc`, `u32 length`, `u8 major, u8 mi
 
 ## 3. Brain ↔ Remote protocol
 
-The remote has **two links**. Wi‑Fi (CC3100) carries bulk data. 6LoWPAN, called "NEEOlink" (JN5168), is low‑power and is used for pairing, wake‑up and push notifications.
+The remote has **two links**. Wi‑Fi (CC3100) carries bulk data. 6LoWPAN, called "NEEOlink" (JN5168), is low‑power and is used for pairing, commands and push notifications. It only reaches the remote while the remote is awake (see 3.6).
 
 ### 3.1 Pairing / "zeroconf" (over 6LoWPAN)
 
@@ -145,12 +145,32 @@ On the Brain, both paths go through `expandRequestUrl()`, which maps the short U
 * `/guilogger/tr2/{info,error,exception}`: log upload. Query parameters `appversion`, `recversion`, `blversion`, `hwversion` and the serial number.
 * `/neeoremote/{neeolink,enableneeolink,disableneeolink}`: set the `neeolink` attribute in `<appConfig>`, which controls whether commands go over 6LoWPAN.
 
+### 3.6 Sleep and reachability over 6LoWPAN
+
+Tested on 2026-12-10 and 2026-12-12 with the stock Brain, plus static analysis of `neeo_release.bin` and the radio firmware embedded in it (`/rom/jn.bin.gz` → `jn516x-tr2.bin`).
+
+**A sleeping remote cannot be reached over 6LoWPAN, not even by the stock Brain.**
+
+* **Push works only while the remote is awake.** A `<updateGui/>` push to a remote in hand ("Welcome Home") made it fetch `gui_xml` within 4–7 s, every time. Once the remote had lain idle for a minute or two, pushes got no reaction; one got a CoAP reply but no fetch. One push answered at 6 min idle (2026-12-10) was probably the remote still on its way to sleep.
+* **Pings get no answer either.** 105 ICMPv6 echo requests from the Brain over `tun0`, 9–11 min after the remote was put down (15, then 90 at 1/s), got no reply. The JN5168 on the Brain still listed the remote as neighbour and as a direct route at the same time, so the Brain side was fine.
+* **The remote's radio does no duty cycling.** The remote's JN5168 runs Contiki (Erbium CoAP, `ctimer`/`etimer`, `sicslowpan`) with the **`nullrdc`** radio driver: while powered it listens all the time. It has no low-power listening and no periodic poll window that a sender could hit.
+* **The main MCU puts the radio to sleep together with itself.** The app's power state machine is `STATE_ACTIVE` → `STATE_ACTIVE_GOING_TO_SLEEP` → `STATE_GOING_TO_SLEEP` → `STATE_SLEEPING` (plus `STATE_WAKING_UP`, the dock and charging states, `STATE_SHUTDOWN`). Entering sleep suspends the threads ("Suspending threads..") and the 6LoWPAN link. Resuming logs "Failed to wakeup 6LowPAN." if the radio does not come back. A JN keepalive thread resets the radio after a timeout ("Keepalive timeout, resetting JN").
+* **Only local events wake the remote:** the LIS2DH accelerometer (lift), the keys and the dock. "Wakeup Requested, giving up sleep" only aborts a sleep that is still in progress.
+* **After waking, the remote contacts the Brain first:** it reconnects Wi‑Fi (3.2), and its radio rejoins the PAN.
+
+**The Brain sets the sleep timeout.** `gui_xml` carries `<appConfig projectId="…" powerSaveTimeout="30" neeolink="…"/>`. Stock cp6 hard-codes `30` in `filerepo/tr2/gui/config.tpl.xml`. The remote parses `powerSaveTimeout` from `gui.xml` and stores it in `/flash/appconfig.xml` as `POWER_SLEEP_TIMEOUT`, so a value stays in effect until a later `gui_xml` changes it. The unit (probably seconds) and whether it controls the screen-off time or the deep-sleep time are **not verified**. The remote stays reachable for one to two minutes, longer than 30 s. The test to measure it: serve `powerSaveTimeout="300"`, send `<updateGui/>`, put the remote down and push at 1, 3, 5 and 7 min.
+
+**For a replacement Brain:**
+
+* "Wake the remote on demand" is not possible over 6LoWPAN. Queue pushes and deliver them when the remote shows up again: on its next CoAP request, Wi‑Fi `checkAirkey`, or `gui_xml`/`guidata_xml` fetch.
+* A larger `powerSaveTimeout` in the served `gui_xml` keeps the remote reachable longer after each use, at a battery cost.
+
 ---
 
 ## 4. Implications for a Home Assistant integration
 
 1. **The Wi‑Fi path is fully emulatable** once the remote has been paired. It needs HTTP :3000 (`gui_xml`, `guidata_xml`, `shorturl`, `checkAirkey` → `OK`), UDP :3201 and the mDNS hostname. Home Assistant (or this Bun server) can serve all of it, with `neeolink="false"` in `appConfig`.
-2. **Pairing and live push need 802.15.4.** Without a 6LoWPAN radio, a new remote cannot get Wi‑Fi credentials, and screens only refresh when the remote pulls. There are three options:
+2. **Pairing and live push need 802.15.4.** Without a 6LoWPAN radio, a new remote cannot get Wi‑Fi credentials, and screens only refresh when the remote pulls. Live push only reaches an awake remote (3.6). There are three options:
    * **Keep the Brain as a radio bridge only.** Disable cp6 and run a tiny CoAP :3901 → HA forwarder plus a push sender on the Brain. The border router and `tun0` keep working unchanged. This is the least effort.
    * **Pair once with the Brain, then retire it.** This works if pull‑only updates are acceptable, but re‑pairing needs the Brain again.
    * **Replace the radio.** Use an 802.15.4 USB stick (for example nRF52840 with Contiki‑NG slip‑radio) and the same airkey/channel. This is feasible but needs the JN5168 link layer and security details, which are still to be reverse‑engineered (`jn5168-cp6.bin`, `/rom/jn.bin.gz`).
