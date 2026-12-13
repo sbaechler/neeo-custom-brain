@@ -165,6 +165,41 @@ Tested on 2026-12-10 and 2026-12-12 with the stock Brain, plus static analysis o
 * "Wake the remote on demand" is not possible over 6LoWPAN. Queue pushes and deliver them when the remote shows up again: on its next CoAP request, Wi‑Fi `checkAirkey`, or `gui_xml`/`guidata_xml` fetch.
 * A larger `powerSaveTimeout` in the served `gui_xml` keeps the remote reachable longer after each use, at a battery cost.
 
+### 3.7 Requests a replacement Brain must answer
+
+Audit of 2026-12-13. Sources: strings of `neeo_release.bin` (0.53.8), the cp6 routes in `re/brain/opt/cp6/cp6.js` (read only), `GUI_XML.md` and the code. No captured request logs exist in the repo (`proxy_logs/` is empty and gitignored). The firmware contains no string for `:3200`, the Brain's web UIs, WebSocket or `systeminfo`, so the remote itself appears not to use them (inferred). "Status" is what `server.ts` does today without `NEEO_UPSTREAM`.
+
+Over Wi-Fi (IPv4, `BRAIN_IPV4`):
+
+| Request | What the answer must contain | Status |
+|---|---|---|
+| ICMP echo to `BRAIN_IPV4` ("Pinging %s") | A reply. The host must own the IP the remote has stored (`<b>` of zeroconf). | OS |
+| `GET :3000/projects/checkAirkey?airkey=<%llx>` | Body `OK` (200, text/plain) or `NOT_THE_BRAIN_YOU_ARE_LOOKING_FOR`. The remote formats the value with `%llx`: unpadded lower-case hex of a 64-bit number, presumably xxhash64(airkey, 42). Not confirmed by a capture. | implemented (`src/airkey.ts`; always `OK` unless `NEEO_AIRKEY` is set) |
+| mDNS `NEEO-xxxxxxxx.local` (= `BRAIN_HOSTNAME`), `_neeo._tcp` | An address record for the hostname when the stored IP does not answer. TXT `upd`, `rel`, `reg`, `hon`. | implemented (`bonjour-service`, `NEEO_MDNS=0` turns it off) |
+| `GET :3000/projects/home/tr2/gui_xml?serial=&appversion=&recversion=&blversion=&hwversion=` | `text/xml`, gzip allowed (the remote sends `Accept-Encoding: gzip`). A `<doc>` as in `GUI_XML.md`, with `<appConfig projectId powerSaveTimeout neeolink/>`. Addresses in it must point to this server. | implemented as a file (`NEEO_GUI_XML`, captured from the stock Brain, addresses rewritten) or generated (`NEEO_GUI_CONFIG` / `NEEO_GUI=generated`, `src/gui.ts`, see `GUI_XML.md`). Proxied with `NEEO_UPSTREAM`. |
+| `GET :3000/projects/home/tr2/guidata_xml` | `text/xml`: the gui-data document (`<version>`, screen content). `projectId` must match `gui_xml`. | file (`NEEO_GUIDATA_XML`) or generated like `gui_xml`. Proxied with `NEEO_UPSTREAM`. |
+| `GET :3000/shorturl/<id>[?a]` | cp6: `200` with the command result as `text/xml`, or `200` with an empty body. | implemented as log + hook (`onCommand`), `200` empty. Home Assistant forwarding is a TODO. Not answered locally when `NEEO_UPSTREAM` is set (the stock Brain executes it). |
+| UDP `:3201`, datagram = short URL as UTF-8 (`/5n`, `5n`, `/shorturl/5n`, optional `?a`) | No reply. cp6 passes the string to the same handler as HTTP and sends nothing back. | implemented (`src/commands.ts`): logs source, length, text and hex, dispatches to the hook; datagrams that are not a plain short URL are logged as hex and dropped. |
+| `GET :3000/tr2firmware/neeo.xml` and `GET :3000/<40 hex>/neeo.xml` | The firmware manifest (`<fw>` with `<v>`, `<f>`, `<crc>`, `<r>`, `<rcrc>`, `<b>`, `<bcrc>`). Only needed for the integrity check and updates. | implemented from `NEEO_TR2_DIR` (a copy of `/opt/tr2` from the user's Brain). 404 without it. |
+| `GET :3000/<40 hex>/{neeo,recovery,bootloader}_release.bin` | The image bytes, `cksum` of the whole file equal to the manifest CRC. | same as above |
+| `POST :3000/guilogger/tr2/{info,error,exception}?serial=&appversion=&…` | `200`, any body. Request body is `text/plain` log text. | implemented (logged, truncated to 2000 characters) |
+| `GET :3000/v1/imagecache/...` (image URLs inside `gui_xml`, e.g. favorites) | The image (PNG/JPEG), resized as the URL asks. | missing (404). The remote shows `placeholderText` instead (unverified). Proxied with `NEEO_UPSTREAM`. |
+| `GET/POST :3000/projects/home/tr2/directory/<key>/{action,browse}`, `POST …/device/<key>/rootitems` | Directory lists (`list.tpl.xml` style) from device adapters. | missing (404). Needs the device layer, out of scope for the Home Assistant design. |
+
+Over 6LoWPAN (CoAP to `[fdXX::1]:3901`, served by `src/coap-server.ts`; the same HTTP paths, `?a` = answer wanted):
+
+| Request | What the answer must contain | Status |
+|---|---|---|
+| `GET projects/home/tr2/zero_conf_xml?a` | The pairing XML (3.1), byte for byte as cp6 renders it. | implemented (`src/zeroconf.ts`, `NEEO_ZEROCONF`) |
+| `GET tr2firmware/neeo.xml?a` | The firmware manifest. | implemented through the HTTP route above (`NEEO_TR2_DIR`); the CoAP server forwards to its own HTTP port |
+| `GET <short url>[?a]` (commands, `TriggerAction`) | Without `?a` no response. With `?a`, a body of at most 65535 bytes. | implemented (`ShortUrlTable`, `onCommand` hook; Home Assistant forwarding is a TODO) |
+| `GET projects/home/tr2/gui_xml`, `guidata_xml` (fallback when Wi-Fi is down) | Same body as over HTTP, at most 65535 bytes. | same as the HTTP rows (forwarded to the local HTTP port) |
+| Push `POST coap://[remote]:5683/update` (Brain to remote) | n/a (outgoing) | implemented (`src/coap-push.ts`) |
+
+Not requested by the remote, so not needed: `/systeminfo`, `/v1/systeminfo`, `/neeoremote/*` (mobile app), `/projects/home/tr2/overrideBrainHost/<ip>` (replaced by serving zeroconf ourselves), `:3200`, `/eui/`. The Svelte UI on `:3200` stays as a development aid.
+
+Open points: (1) The exact bytes the remote sends in `checkAirkey` (hash or key, padding) need one capture; until then every plausible encoding matches. (2) Whether the UDP datagram carries `/5n` or `/shorturl/5n` is not verified; both parse. (3) What the remote does when `neeo.xml` is a 404 is unknown, so serve it from `NEEO_TR2_DIR`. (4) The `gui_xml`/`guidata_xml` generator uses our own templates (the cp6 ones are proprietary); the short-URL table comes from the same config. It still needs a live test (`GUI_XML.md`, "Generated gui_xml"). (5) The image cache paths and whether the remote tolerates missing images.
+
 ---
 
 ## 4. Implications for a Home Assistant integration

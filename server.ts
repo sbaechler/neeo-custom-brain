@@ -5,19 +5,28 @@ import fs from 'fs';
 import { RelayLink, upstreamHandler } from './src/coap-bridge.ts';
 import { CoapServer } from './src/coap-server.ts';
 import { ShortUrlTable, createCoapHandler } from './src/coap-handlers.ts';
-import { airkeyResponse } from './src/airkey.ts';
 import { loadZeroconfConfig, withZeroconf } from './src/zeroconf.ts';
+import { UnknownPathLog, createBrainRouter, patchCapturedGuiXml, patchGuidataXml } from './src/brain-http.ts';
+import { startUdpCommandServer, type CommandHook } from './src/commands.ts';
+import { buildGuiDataXml, buildGuiXml, defaultGuiConfig, loadGuiConfig, resolveTr2Version, assertNotMixed, usedActionIds, type GuiConfig } from './src/gui.ts';
 
 console.log("Starting NEEO Brain Emulator...");
 
-const REAL_BRAIN_IP = "192.168.178.61";
+// NEEO_UPSTREAM  base URL of a stock Brain, e.g. http://<ip>:3000. Unset (default):
+// no proxy, unknown paths get 404 and are logged once per path. Set: every path this server
+// does not answer itself is proxied there (and logged to proxy_logs/).
+const UPSTREAM = process.env.NEEO_UPSTREAM ? process.env.NEEO_UPSTREAM.replace(/\/+$/, '') : undefined;
+if (UPSTREAM) new URL(UPSTREAM); // fail early on a malformed value
 const LOG_DIR = join(process.cwd(), 'proxy_logs');
+console.log(UPSTREAM ? `[proxy] unknown paths go to ${UPSTREAM}` : '[proxy] disabled (NEEO_UPSTREAM unset): unknown paths get 404');
 
-// Clear logs on restart
-if (fs.existsSync(LOG_DIR)) {
-  fs.rmSync(LOG_DIR, { recursive: true, force: true });
+if (UPSTREAM) {
+  // Clear logs on restart
+  if (fs.existsSync(LOG_DIR)) {
+    fs.rmSync(LOG_DIR, { recursive: true, force: true });
+  }
+  fs.mkdirSync(LOG_DIR, { recursive: true });
 }
-fs.mkdirSync(LOG_DIR, { recursive: true });
 
 // 1. mDNS Broadcast
 // NEEO_MDNS=0 skips the zeroconf announcement (used by the CoAP bridge spike,
@@ -62,6 +71,31 @@ console.log(mdnsEnabled ? '[mDNS] _neeo._tcp published on port 3000' : '[mDNS] d
 const zeroconf = process.env.NEEO_ZEROCONF ? loadZeroconfConfig(process.env.NEEO_ZEROCONF) : undefined;
 if (zeroconf) console.log(`[CoAP] zero_conf_xml served locally (brain ${zeroconf.brainIpv4})`);
 
+// Short-URL table shared by CoAP, HTTP /shorturl/<id> and UDP :3201 (COAP_SHORTURLS, JSON file).
+const shortUrls = process.env.COAP_SHORTURLS
+  ? ShortUrlTable.fromJSON(await Bun.file(process.env.COAP_SHORTURLS).text())
+  : new ShortUrlTable();
+
+// Generated gui_xml / guidata_xml (opt-in, src/gui.ts; docs/GUI_XML.md "Generated gui_xml").
+//   NEEO_GUI_CONFIG=<json>  our own screens;  NEEO_GUI=generated  the placeholder Home Assistant screen.
+// A captured file (NEEO_GUI_XML / NEEO_GUIDATA_XML) still wins per document; the generated
+// documents win over NEEO_UPSTREAM. The config's short-url ids are added to the table above
+// (COAP_SHORTURLS entries with the same id win).
+let guiConfig: GuiConfig | undefined;
+if (process.env.NEEO_GUI_CONFIG || process.env.NEEO_GUI === 'generated') {
+  guiConfig = process.env.NEEO_GUI_CONFIG ? loadGuiConfig(process.env.NEEO_GUI_CONFIG) : defaultGuiConfig();
+  guiConfig.neeolink ??= !!(process.env.COAP_LISTEN_ADDR || process.env.COAP_RELAY_HOST);
+  // Never guessed: config value or <v> of NEEO_TR2_DIR/neeo.xml, else this throws and the server does not start.
+  guiConfig.tr2version = resolveTr2Version(guiConfig, process.env.NEEO_TR2_DIR);
+  assertNotMixed(process.env.NEEO_GUI_XML, process.env.NEEO_GUIDATA_XML);
+  for (const [id, target] of Object.entries(guiConfig.actions)) if (!shortUrls.get(id)) shortUrls.set(id, target);
+  buildGuiXml(guiConfig); // fail at startup, not on the remote's first request
+  console.log(`[gui] generated gui_xml/guidata_xml from ${process.env.NEEO_GUI_CONFIG ?? 'the placeholder config'} (${guiConfig.screens.length} screens, ${usedActionIds(guiConfig).length} actions, neeolink=${guiConfig.neeolink}, tr2version=${guiConfig.tr2version})`);
+}
+
+// TODO(HA): forward NEEOlink commands to Home Assistant; until then they are only logged.
+const commandHook: CommandHook | undefined = undefined;
+
 let coap: RelayLink | undefined;
 if (process.env.COAP_RELAY_HOST) {
   coap = new RelayLink({
@@ -69,8 +103,8 @@ if (process.env.COAP_RELAY_HOST) {
     relayHost: process.env.COAP_RELAY_HOST,
     relayPort: Number(process.env.COAP_RELAY_PORT || 3904),
     handler: zeroconf
-      ? withZeroconf(upstreamHandler(`http://${REAL_BRAIN_IP}:3000`, (l) => console.log(l)), zeroconf, (l) => console.log(l))
-      : upstreamHandler(`http://${REAL_BRAIN_IP}:3000`, (l) => console.log(l)),
+      ? withZeroconf(upstreamHandler(UPSTREAM, (l) => console.log(l)), zeroconf, (l) => console.log(l))
+      : upstreamHandler(UPSTREAM, (l) => console.log(l)),
   });
   await coap.start();
 }
@@ -83,9 +117,6 @@ if (process.env.COAP_RELAY_HOST) {
 //   NEEO_AIRKEY      hex airkey for /projects/checkAirkey (unset = always OK)
 let coapDirect: CoapServer | undefined;
 if (process.env.COAP_LISTEN_ADDR) {
-  const shortUrls = process.env.COAP_SHORTURLS
-    ? ShortUrlTable.fromJSON(await Bun.file(process.env.COAP_SHORTURLS).text())
-    : new ShortUrlTable();
   coapDirect = new CoapServer({
     hostname: process.env.COAP_LISTEN_ADDR,
     port: Number(process.env.COAP_LISTEN_PORT || 3901),
@@ -95,7 +126,7 @@ if (process.env.COAP_LISTEN_ADDR) {
         shortUrls,
         hosts: { '*': process.env.COAP_HTTP_HOST || 'http://127.0.0.1:3000' },
         log: (l) => console.log(l),
-        // TODO(HA): onCommand forwards NEEOlink commands to Home Assistant instead of HTTP.
+        onCommand: commandHook,
       }),
     ),
   });
@@ -115,25 +146,38 @@ function withCors(headers: Record<string, string> = {}) {
   return { ...CORS_HEADERS, ...headers };
 }
 
-function escapeRegExp(value: string) {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
+const unknownPaths = new UnknownPathLog((l) => console.log(l));
+const brainRouter = createBrainRouter({
+  hasUpstream: !!UPSTREAM,
+  airkey: process.env.NEEO_AIRKEY,
+  airkeyLocal: !!coapDirect || process.env.NEEO_AIRKEY !== undefined,
+  // gui_xml / guidata_xml / firmware captured from the user's own Brain (see README)
+  guiXmlFile: process.env.NEEO_GUI_XML,
+  guidataXmlFile: process.env.NEEO_GUIDATA_XML,
+  tr2Dir: process.env.NEEO_TR2_DIR,
+  generated: guiConfig && {
+    guiXml: () => buildGuiXml(guiConfig!),
+    // brainHostname = the same brainId constant as the mDNS `hon` TXT record and the stock-file patching
+    guidataXml: () => buildGuiDataXml(guiConfig!, { brainHostname: brainId }),
+  },
+  brainId,
+  localIp,
+  shortUrls,
+  onCommand: commandHook,
+  log: (l) => console.log(l),
+});
 
-function patchCapturedGuiXml(xml: string, requestHost: string | null) {
-  const host = requestHost || `${brainId}.local:3000`;
-  const baseUrl = `http://${host}`;
-
-  return xml
-    .replace(/192\.168\.178\.61/g, localIp)
-    .replace(/192\.168\.1\.177:3000/g, host)
-    .replace(/v1&#x2F;imagecache&#x2F;getresized&#x2F;100&#x2F;80&#x2F;http%3A%2F%2F(?:\d{1,3}\.){3}\d{1,3}%3A3000%2Fv1%2Fimagecache%2Fdefault%2Ffavorite%2F/g, `v1&#x2F;imagecache&#x2F;getresized&#x2F;100&#x2F;80&#x2F;${encodeURIComponent(`${baseUrl}/v1/imagecache/default/favorite/`)}`)
-    .replace(new RegExp(escapeRegExp(`http://${brainId}.local:3000`), 'g'), baseUrl);
-}
-
-function patchGuidataXml(xml: string) {
-  return xml
-    .replace(/brainHostname="[^"]+"/g, `brainHostname="${brainId.toLowerCase()}"`)
-    .replace(/projectId="[^"]+"/g, 'projectId="1774591238783"');
+// UDP :3201, the remote's fire-and-forget command path over Wi-Fi (NEEO_UDP=0 disables,
+// NEEO_UDP_PORT overrides the port).
+if (process.env.NEEO_UDP !== '0') {
+  try {
+    await startUdpCommandServer(
+      { shortUrls, onCommand: commandHook, log: (l) => console.log(l) },
+      { hostname: process.env.NEEO_UDP_HOST, port: Number(process.env.NEEO_UDP_PORT || 3201) },
+    );
+  } catch (e: any) {
+    console.error(`[udp] cannot bind command socket: ${e.message}`);
+  }
 }
 
 let requestCounter = 0;
@@ -147,11 +191,6 @@ serve({
     const reqId = (++requestCounter).toString().padStart(4, '0');
     const safePath = url.pathname.replace(/[^a-zA-Z0-9_-]/g, '_');
     
-    // The remote's "is this my Brain?" check over Wi-Fi (docs/HARDWARE.md 3.2).
-    if (url.pathname === '/projects/checkAirkey' && (coapDirect || process.env.NEEO_AIRKEY !== undefined)) {
-      return airkeyResponse(url, process.env.NEEO_AIRKEY);
-    }
-
     // Debug endpoints for the CoAP bridge (direct server or relay spike).
     if (coapDirect && url.pathname === '/debug/wake') {
       const remote = url.searchParams.get('remote') || coapDirect.registry.latest()?.addr;
@@ -195,11 +234,22 @@ serve({
       return new Response(null, { status: 204, headers: withCors() });
     }
 
-    // Proxy request to real brain
-    const targetUrl = `http://${REAL_BRAIN_IP}:3000${url.pathname}${url.search}`;
+    // Requests this server answers itself (checkAirkey, gui_xml files, shorturl, firmware, logs)
+    const sock = server.requestIP(req);
+    const local = await brainRouter(req, sock ? { address: sock.address, port: sock.port } : undefined);
+    if (local) return local;
+
+    if (!UPSTREAM) {
+      unknownPaths.note(req.method, url.pathname);
+      return new Response('Not found', { status: 404, headers: withCors() });
+    }
+
+    // Proxy request to the stock Brain (NEEO_UPSTREAM)
+    const upstreamUrl = new URL(UPSTREAM);
+    const targetUrl = `${UPSTREAM}${url.pathname}${url.search}`;
     const proxyHeaders = new Headers(req.headers);
     // Don't forward host header so we don't confuse the real brain
-    proxyHeaders.set('host', `${REAL_BRAIN_IP}:3000`);
+    proxyHeaders.set('host', upstreamUrl.host);
     proxyHeaders.delete('accept-encoding');
 
     let reqBody = null;
@@ -235,7 +285,7 @@ serve({
     // If it's gui_xml or guidata_xml, we need to intercept and patch the IPs
     if (url.pathname === '/projects/home/tr2/gui_xml') {
       let text = new TextDecoder().decode(resBodyBuffer);
-      text = patchCapturedGuiXml(text, req.headers.get('host'));
+      text = patchCapturedGuiXml(text, { requestHost: req.headers.get('host'), localIp, brainId });
 
       const acceptsGzip = req.headers.get('accept-encoding')?.includes('gzip');
       if (acceptsGzip) {
@@ -249,7 +299,7 @@ serve({
     } 
     else if (url.pathname === '/projects/home/tr2/guidata_xml') {
       let text = new TextDecoder().decode(resBodyBuffer);
-      text = patchGuidataXml(text);
+      text = patchGuidataXml(text, brainId);
 
       const acceptsGzip = req.headers.get('accept-encoding')?.includes('gzip');
       if (acceptsGzip) {

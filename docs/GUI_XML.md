@@ -134,3 +134,42 @@ Because the UI is generated strictly from the XML, a Custom Brain (Emulator) can
 4. Catch `GET /shorturl/my_custom_id` in your server to execute your own code.
 
 This effectively turns the NEEO Remote into an open, fully native, and highly responsive programmable touch display.
+
+---
+
+## Generated gui_xml
+
+`src/gui.ts` builds `gui_xml` and `guidata_xml` from a small typed config, so the server runs with no stock Brain. It is opt-in: `NEEO_GUI_CONFIG=<json>` (a `GuiConfig`), or `NEEO_GUI=generated` for a placeholder "Home Assistant" screen whose buttons only log. Setting only one of `NEEO_GUI_XML`/`NEEO_GUIDATA_XML` in generated mode is a startup error (the projectIds would differ). Order of answers per document: captured file (`NEEO_GUI_XML`/`NEEO_GUIDATA_XML`), generator, `NEEO_UPSTREAM` proxy, 404 (see the README). **Not yet tested on a live remote.**
+
+### What the remote needs (findings and sources)
+
+Sources: the Brain's cp6 (`re/brain/opt/cp6/cp6.js`, `filerepo/tr2/*.tpl.xml`) and strings of the remote firmware `re/brain/opt/tr2/neeo_release.bin` 0.53.8. Both are read-only references and gitignored; our templates are written from the structure, not copied.
+
+* **Transport.** cp6 answers `GET /projects/home/tr2/gui_xml` and `guidata_xml` with `Content-Type: text/xml` and the document as a plain string (`s.get("/gui_xml")` in cp6.js). The remote's HTTP client (`HttpHelper.cpp`) reads `Content-Length`, `Transfer-Encoding: chunked` and `Content-Encoding: gzip`, sends `Accept-Encoding`, and fails with "HTTP Status not OK" on anything but 200. Whether nginx gzips the stock answer is not known (nginx's config was not pulled). We gzip when the remote asks (`xmlResponse` in `src/brain-http.ts`) and send identity otherwise. The same body over CoAP is uncompressed and at most 65535 bytes (HARDWARE.md 3.3, 3.7); the generator output is about 5 KB and `buildGuiXml` rejects a config whose document exceeds 65535 bytes.
+* **Bytes.** cp6 minifies its templates (`dist:xmlmin`, no whitespace between tags), runs the result through an ASCII transliteration that also drops any character that would turn into `& ' " < >`, and has no XML declaration. The firmware has a `Utf8ToExtendedAscii` helper and tinyxml2. We emit printable ASCII only (`toAscii` first, then escaping), no BOM, no declaration, no whitespace between tags.
+* **gui_xml** is `<doc>` with, in this order: `keypadMapping`, `header`, `guiConfig`, `appConfig`, `font-styles`, `popupStyle`*, `screen`*. The firmware logs "Error in parsing gui.xml for appConfig, couldn't find appConfig tag", so `appConfig` with `projectId`, `powerSaveTimeout`, `neeolink` is mandatory. The remote copies them to `/flash/appconfig.xml` (HARDWARE.md 3.1, 3.6).
+* **guidata_xml** is `<update><version tr2version projectId brainHostname/>...</update>` (cp6: `version.tpl.xml` inside `gui.tpl.data.xml`; more children are live data: `pushAction`, `screenContent`). The firmware compares the three values: "Gui Version not matching, requesting update" (projectId differs from the stored one, it reloads `gui_xml`), "Gui Data detected new firmware upgrade for remote" (`tr2version` differs from its own version) and "New Brain hostname detected, will update the AppConfig" (`brainHostname`). So `projectId` must be the same in both documents and `tr2version` must equal the firmware the remote runs. cp6 takes `tr2version` from the `<v>` of `/opt/tr2/neeo.xml`; `server.ts` does the same with `NEEO_TR2_DIR`. It is never guessed: without an explicit `tr2version` in the config or a readable `neeo.xml` with a `<v>`, the server refuses to start in generated mode (and `buildGuiDataXml` throws). `brainHostname` is the server's `brainId`, the same constant as the mDNS `hon` record.
+* **Short URLs.** cp6 rewrites every `TriggerAction('<long url>')` in the finished document to `TriggerAction('<short id>')`. Several actions in one attribute are joined with `;`. We write the short ids directly and build the matching `ShortUrlTable` from the config.
+* **Escaping.** cp6 renders with mustache, which escapes `& < > " ' / ` =` (the `/` as `&#x2F;`). We escape `& < > " '` (`'` as `&#39;`). Action attributes contain only validated ids, so their `'` stay literal, as in the stock files.
+
+### What is generated
+
+* `keypadMapping` (the 14 key codes, long-press and repeat), a status `header` (battery, 6LoWPAN, Wi-Fi), `guiConfig` (start screen and the touch/pagination constants), `appConfig`, six `font-style`s (a small table in `gui.ts`; file names and sizes are interoperability values of the remote).
+* One `<screen type="Custom">` per config screen: a status header, key overrides (HOME goes to the start screen, POWER long press opens the power popup, MENU opens `settings`, then config `keys`, then the screen's own `keys`), an optional title, then `textView`s and `button`s laid out automatically (grid with 1..3 columns, 480x800 px). More than one screen gets `collection="i/n"` dots and swipe navigation.
+* A built-in `settings` screen (RELOAD calls `ReloadGUI()`) and the `PowerOffConfirm` popup (`PowerOff(0)`, `PowerOff(1)`, `HidePopup()`). `settingsScreen: false` drops the settings screen.
+* `projectId` defaults to 13 digits derived from the generated document, so editing the config makes the remote reload. `neeolink` defaults to true when the CoAP server or relay is configured, else false. `powerSaveTimeout` defaults to 30.
+* `guidata_xml` is only the `<version/>` element.
+
+### What is not generated
+
+Scenario/recipe screens, rooms, device widgets (sliders, players, lists), the loading screen, images from `/v1/imagecache`, icons (`icoChar`), data-bound `screenContent`/`pushAction`, and the stock `onLoad`/`onPullDown`/overscroll attributes. The structural comparison with the stock templates (test `structure vs. the stock gui_xml`, runs only when `re/` is present) prints what differs.
+
+### Open questions (need the awake remote)
+
+1. Does the remote render this document at all, in particular without the stock `loading` screen and with only our `header`? (`appConfig` is the only element the firmware is known to require.)
+2. Are `font-style` file names (`fontlight.ttf`, `fontbold.ttf`) and the `contentId` images valid on the remote? The images are in the firmware ROM; the fonts are taken from the stock templates.
+3. Does a literal `[[...]]` in a text attribute get treated as a data binding? We pass such text through unchanged (the header relies on it).
+4. Is `'` as `&#39;` decoded in `text` attributes (tinyxml2 should)? `collection`/`onSlideTo*` are documented above but not used by the stock home/room screens we rendered.
+5. Gzip: does the remote work with identity as well as gzip, and is stock nginx gzipping? Also whether `Content-Type: text/xml; charset=utf-8` (Express) vs. `text/xml` matters.
+6. Does the changed `projectId` really trigger one reload and then stay quiet, and what does the remote do when `tr2version` does not match (it must not start a firmware download)?
+7. Unit and effect of `powerSaveTimeout` (HARDWARE.md 3.6).

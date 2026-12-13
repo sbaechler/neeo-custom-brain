@@ -31,6 +31,30 @@ If you need to access the configuration or system menu of an original NEEO Brain
 3. **Restart the remote control:**
    Turn the remote control off and on again (or disconnect the old Brain from power). The remote control should now discover this new Brain via mDNS and connect to it.
 
+## Running without a stock Brain
+
+The Brain now runs our own image, so this server answers everything the remote asks itself (`docs/HARDWARE.md` 3.7 lists the requests and what is still missing). Unknown HTTP paths get 404 and are logged once per path. To keep the old behaviour (proxy every path this server does not answer to a stock Brain, log it to `proxy_logs/`), set `NEEO_UPSTREAM`.
+
+| Variable | Meaning |
+|---|---|
+| `NEEO_UPSTREAM` | `http://<ip>:3000` of a stock Brain. Unset (default) = no proxy. |
+| `NEEO_GUI_XML`, `NEEO_GUIDATA_XML` | Files with `gui_xml` / `guidata_xml`, captured once from the stock Brain (`curl -o gui.xml 'http://<brain>:3000/projects/home/tr2/gui_xml'`). Addresses in them are rewritten to this server. Without them the paths are 404. |
+| `NEEO_GUI_CONFIG` | JSON file (`GuiConfig`, `src/gui.ts`) to generate `gui_xml` and `guidata_xml` from, so no stock Brain is needed. Its short-URL ids are added to the short-URL table. See `docs/GUI_XML.md` "Generated gui_xml". |
+| `NEEO_GUI=generated` | Same with the built-in placeholder "Home Assistant" screen (buttons only log). `NEEO_GUI_CONFIG` wins if both are set. |
+| `NEEO_TR2_DIR` | Copy of the stock Brain's `/opt/tr2` (`neeo.xml` and the three `.bin` images) for `/tr2firmware/neeo.xml` and `/<sha1>/…`. Do not commit it. |
+| `COAP_SHORTURLS` | JSON `{"<short id>": "<long url>"}`, used by CoAP, `GET /shorturl/<id>` and UDP. Optional: unknown ids are passed to the command hook unexpanded. |
+| `NEEO_UDP` / `NEEO_UDP_PORT` / `NEEO_UDP_HOST` | UDP command socket (default `0.0.0.0:3201`; `NEEO_UDP=0` turns it off). Every datagram is logged (source, length, text, hex). Nothing is ever sent back. |
+| `NEEO_AIRKEY` | Hex airkey for `checkAirkey`. Unset = always `OK`. |
+
+Who answers `gui_xml` / `guidata_xml`, per document, first match wins: (1) the captured file (`NEEO_GUI_XML` / `NEEO_GUIDATA_XML`, if set and present); (2) the generator (`NEEO_GUI_CONFIG` / `NEEO_GUI=generated`); (3) the stock Brain when `NEEO_UPSTREAM` is set (patched as before); (4) 404, logged once. Setting only one of the two captured files while the generator is on is a startup error (the `projectId` would differ and the remote would keep reloading). The generator also needs the firmware version: `tr2version` in the config or `NEEO_TR2_DIR/neeo.xml`; without either the server does not start.
+
+Commands (`/shorturl/<id>` and UDP) are logged and handed to the `onCommand` hook in `server.ts`. That hook is still empty, so nothing is executed until the Home Assistant forwarding is written.
+
+```bash
+NEEO_GUI_XML=./gui.xml NEEO_GUIDATA_XML=./guidata.xml NEEO_ZEROCONF=./zeroconf.json \
+  COAP_LISTEN_ADDR=:: bun server.ts
+```
+
 ## Connecting the Remote to the Custom Server
 
 Since the NEEO Remote relies on a proprietary 6LoWPAN connection to discover the Brain's IP address (rather than just using mDNS), the easiest way to connect it to your custom emulator is by using an undocumented endpoint on the **Original NEEO Brain**.
