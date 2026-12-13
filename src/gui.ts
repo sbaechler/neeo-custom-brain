@@ -15,6 +15,11 @@ import { ShortUrlTable, toAscii } from "./coap-handlers.ts";
 export const HARDWARE_KEYS = ["MUTE", "HOME", "POWER", "VOLUP", "VOLDOWN", "BACK", "CHUP", "CHDOWN", "LEFT", "RIGHT", "UP", "DOWN", "OK", "MENU"] as const;
 export type HardwareKey = (typeof HARDWARE_KEYS)[number];
 
+/** The id a screen has in the XML: the start screen is always "0", the others keep their config id. The single mapping used by every reference. */
+export type XmlId = (configId: string) => string;
+const xmlIdFor = (start: string): XmlId => (id) => (id === start ? START_SCREEN_XML_ID : id);
+const startOf = (cfg: GuiConfig): string => cfg.startScreen ?? cfg.screens[0]!.id;
+
 /** What a button or key does. A plain string is a short-URL id (`TriggerAction('<id>')`). */
 export type GuiAction = string | { trigger: string } | { screen: string; direction?: 1 | -1 } | { reload: true } | { popup: typeof POWER_POPUP_ID };
 export type GuiActions = GuiAction | GuiAction[];
@@ -88,6 +93,10 @@ export const DEFAULT_POWER_SAVE_TIMEOUT = 30;
 export const MAX_GUI_XML_BYTES = 65535;
 export const SETTINGS_SCREEN_ID = "settings";
 export const POWER_POPUP_ID = "PowerOffConfirm";
+/** The remote refuses any gui_xml whose start screen (`startScreenId`) is not "0" (found by bisecting against a stock document). */
+export const START_SCREEN_XML_ID = "0";
+/** Nested screen the firmware fills from guidata; it names the id. */
+export const ACTIVE_SCREEN_ID = "active";
 
 const ID = /^[A-Za-z0-9_-]{1,64}$/;
 const SCREEN_W = 480;
@@ -208,7 +217,8 @@ export function validateGuiConfig(cfg: GuiConfig): void {
   for (const s of cfg.screens) {
     if (!ID.test(s.id ?? "")) bad(`screen id ${JSON.stringify(s.id)} must match ${ID}`);
     if (screenIds.has(s.id)) bad(`duplicate screen id "${s.id}"`);
-    if ((settings && s.id === SETTINGS_SCREEN_ID) || s.id === POWER_POPUP_ID) bad(`screen id "${s.id}" is reserved`);
+    if ((settings && s.id === SETTINGS_SCREEN_ID) || s.id === POWER_POPUP_ID || s.id === LOADING_SCREEN_ID || s.id === ACTIVE_SCREEN_ID) bad(`screen id "${s.id}" is reserved`);
+    if (s.id === START_SCREEN_XML_ID && s.id !== (cfg.startScreen ?? cfg.screens[0]!.id)) bad(`screen id "${s.id}" is reserved for the start screen`);
     screenIds.add(s.id);
     if (s.columns !== undefined && !(Number.isInteger(s.columns) && s.columns >= 1 && s.columns <= 3)) bad(`screen "${s.id}": columns must be 1..3`);
   }
@@ -259,27 +269,27 @@ export function shortUrlsFromConfig(cfg: GuiConfig): ShortUrlTable {
 
 // ---- rendering ------------------------------------------------------------------------
 
-function expr(a: GuiAction): string {
+function expr(a: GuiAction, xid: XmlId): string {
   if (typeof a === "string") return `TriggerAction('${a}')`;
   if ("trigger" in a) return `TriggerAction('${a.trigger}')`;
-  if ("screen" in a) return `ChangeScreen('${a.screen}',${a.direction ?? 1})`;
+  if ("screen" in a) return `ChangeScreen('${xid(a.screen)}',${a.direction ?? 1})`;
   if ("popup" in a) return `ShowPopup('${a.popup}')`;
   return "ReloadGUI()";
 }
 
-const exprs = (a: GuiActions | undefined): string | undefined => {
+const exprs = (a: GuiActions | undefined, xid: XmlId): string | undefined => {
   const l = listActions(a);
-  return l.length ? l.map(expr).join(";") : undefined;
+  return l.length ? l.map((x) => expr(x, xid)).join(";") : undefined;
 };
 
-function renderKeys(bindings: KeyBindings): string {
+function renderKeys(bindings: KeyBindings, xid: XmlId): string {
   return HARDWARE_KEYS.filter((k) => bindings[k]).map((k) => {
     const b = bindings[k]!;
-    return `<key${attrs([["id", k], ["onPress", exprs(b.onPress)], ["onLongPress", exprs(b.onLongPress)], ["onRelease", exprs(b.onRelease)]])}/>`;
+    return `<key${attrs([["id", k], ["onPress", exprs(b.onPress, xid)], ["onLongPress", exprs(b.onLongPress, xid)], ["onRelease", exprs(b.onRelease, xid)]])}/>`;
   }).join("");
 }
 
-function renderElements(s: GuiScreen): string {
+function renderElements(s: GuiScreen, xid: XmlId): string {
   let out = "";
   let y = HEADER_H + GAP;
   if (s.title) {
@@ -307,7 +317,7 @@ function renderElements(s: GuiScreen): string {
     rowH = Math.max(rowH, h);
     out += `<button${attrs([
       ["x", MARGIN + col * (cellW + GAP)], ["y", y], ["width", cellW], ["height", h],
-      ["onClick", exprs(e.onClick)], ["onLongPress", exprs(e.onLongPress)],
+      ["onClick", exprs(e.onClick, xid)], ["onLongPress", exprs(e.onLongPress, xid)],
       ["frameColor", FRAME], ["font", "normal"], ["text", e.text], ["textColor", WHITE], ["activeTextColor", ACTIVE],
     ])}/>`;
     if (++col === cols) endRow();
@@ -318,6 +328,7 @@ function renderElements(s: GuiScreen): string {
 }
 
 function renderScreen(cfg: GuiConfig, s: GuiScreen, index: number, start: string): string {
+  const xid = xmlIdFor(start);
   const n = cfg.screens.length;
   const settings = cfg.settingsScreen !== false;
   const keys: KeyBindings = {
@@ -327,20 +338,22 @@ function renderScreen(cfg: GuiConfig, s: GuiScreen, index: number, start: string
     ...cfg.keys,
     ...s.keys,
   };
-  const keyXml = renderKeys(keys);
+  const keyXml = renderKeys(keys, xid);
   const prev = cfg.screens[index - 1];
   const next = cfg.screens[index + 1];
   const open = `<screen${attrs([
-    ["type", "Custom"], ["id", s.id],
+    ["type", "Custom"], ["id", xid(s.id)],
     ["collection", n > 1 ? `${index + 1}/${n}` : undefined],
-    ["onSlideToLeft", next ? `ChangeScreen('${next.id}',1)` : undefined],
-    ["onSlideToRight", prev ? `ChangeScreen('${prev.id}',-1)` : undefined],
+    ["onSlideToLeft", next ? `ChangeScreen('${xid(next.id)}',1)` : undefined],
+    ["onSlideToRight", prev ? `ChangeScreen('${xid(prev.id)}',-1)` : undefined],
   ])}>`;
-  return `${open}<header height="${HEADER_H}"/>${keyXml}${renderElements(s)}</screen>`;
+  // Only the start screen carries the empty nested screen the firmware fills from guidata.
+  const active = s.id === start ? `<screen type="Custom" id="${ACTIVE_SCREEN_ID}" x="0" y="0" width="${SCREEN_W}" height="250" layer="1"/>` : "";
+  return `${open}<header height="${HEADER_H}"/>${keyXml}${active}${renderElements(s, xid)}</screen>`;
 }
 
 function renderSettings(start: string): string {
-  const back = `ChangeScreen('${start}',-1)`;
+  const back = `ChangeScreen('${xmlIdFor(start)(start)}',-1)`;
   const t = (text: string, y: number) => `<textView${attrs([["x", 0], ["y", y], ["width", SCREEN_W], ["height", 50], ["font", "largelight"], ["alignment", "Center"], ["textColor", WHITE], ["text", text]])}/>`;
   const b = (text: string, y: number, onClick: string) =>
     `<button${attrs([["x", MARGIN], ["y", y], ["width", SCREEN_W - 2 * MARGIN], ["height", 90], ["onClick", onClick], ["frameColor", FRAME], ["font", "normal"], ["text", text], ["textColor", WHITE], ["activeTextColor", ACTIVE]])}/>`;
@@ -350,6 +363,56 @@ function renderSettings(start: string): string {
     t("Settings", HEADER_H + GAP) + b("RELOAD", 130, "ReloadGUI()") + b("BACK", 240, back) +
     `</screen>`
   );
+}
+
+/** The remote's firmware switches to a screen with id "loading" (with a loader "loadingProgress")
+ *  by name (Manager.cpp, ResetLoader), so every gui_xml carries one. Our own minimal version. */
+export const LOADING_SCREEN_ID = "loading";
+function renderLoading(): string {
+  return (
+    `<screen type="Custom" id="${LOADING_SCREEN_ID}" onLoad="KeepAwake(1);ResetLoader()" onUnload="KeepAwake(0)">` +
+    `<key id="POWER" onLongPress="ShowPopup('${POWER_POPUP_ID}')"/>` +
+    `<loader${attrs([["id", "loadingProgress"], ["x", 0], ["y", 200]])}>` +
+    `<textView${attrs([["x", 50], ["y", 185], ["width", 380], ["height", 30], ["font", "normal"], ["alignment", "Center"], ["textColor", WHITE], ["text", "Loading"]])}/>` +
+    `</loader></screen>`
+  );
+}
+
+/** Popup ids the remote's firmware shows by name (FirmwareUpgradeService, low battery, charging,
+ *  reload, generic messages). Stock always defines them; without them the remote does not get past
+ *  "Loading interface". Our own minimal versions: the firmware fills <message> elements itself. */
+export const FIRMWARE_POPUP_IDS = [
+  "blocking", "message", "messageOkReboot", "charging_screen", "UpgradeConfirm",
+  "upgradeBrainConfirm", "upgradeBrainFailed", "BrainUpgrading", "upgradeBrainVersionCheck",
+] as const;
+function renderFirmwarePopups(): string {
+  const BLACK = "#FF000000";
+  const box = (id: string, inner: string, extra: Array<[string, string | number]> = []) =>
+    `<popupStyle${attrs([["id", id], ["x", 20], ["y", 250], ["height", 250], ["width", 440], ["backgroundColor", WHITE], ["edgeRadius", 15], ...extra])}>${inner}</popupStyle>`;
+  const msg = (h: number) => `<message${attrs([["font", "normal"], ["alignment", "Center"], ["x", 10], ["y", 0], ["width", 420], ["height", h], ["backgroundColor", "#00000000"], ["textColor", BLACK]])}/>`;
+  const btn = (text: string, onClick: string) =>
+    `<button${attrs([["x", 0], ["y", 148], ["height", 102], ["width", 440], ["alignment", "Center"], ["onClick", onClick], ["text", text], ["backgroundColor", WHITE], ["textColor", BLACK], ["font", "large"]])}/>`;
+  const full = (id: string, inner: string) =>
+    `<popupStyle${attrs([["id", id], ["x", 0], ["y", 0], ["height", SCREEN_H], ["width", SCREEN_W], ["backgroundColor", BLACK], ["locked", "true"]])}>${inner}</popupStyle>`;
+  const line = (y: number, text: string) =>
+    `<textView${attrs([["font", "normal"], ["alignment", "Center"], ["x", 0], ["y", y], ["width", SCREEN_W], ["height", 30], ["textColor", WHITE], ["text", text]])}/>`;
+  const bigBtn = (y: number, text: string, onClick: string) =>
+    `<button${attrs([["x", 77], ["y", y], ["width", 326], ["height", 90], ["onClick", onClick], ["frameColor", FRAME], ["font", "large"], ["text", text], ["textColor", WHITE], ["activeTextColor", ACTIVE]])}/>`;
+  return [
+    box("blocking", msg(250)),
+    box("message", msg(130) + btn("CLOSE", "HidePopup()")),
+    box("messageOkReboot", msg(130) + btn("Restart", "PowerOff(1)")),
+    `<popupStyle${attrs([["id", "charging_screen"], ["x", 0], ["y", 0], ["height", SCREEN_H], ["width", SCREEN_W], ["backgroundColor", BLACK], ["locked", "true"]])}>` +
+      `<chargingIcon${attrs([["id", "charging"], ["foregroundColor", "#FF00FF00"], ["backgroundColor", BLACK], ["x", 83], ["y", 315], ["height", 150], ["width", 300], ["animationNumber", 2]])}/></popupStyle>`,
+    `<popupStyle${attrs([["id", "UpgradeConfirm"], ["x", 0], ["y", 250], ["height", 250], ["width", SCREEN_W], ["backgroundColor", WHITE], ["locked", "true"]])}>` +
+      `<message${attrs([["font", "normal"], ["alignment", "Center"], ["x", 10], ["y", 0], ["width", 460], ["height", 130], ["backgroundColor", "#00000000"], ["textColor", BLACK], ["text", "Remote firmware update available"]])}/>` +
+      `<button${attrs([["x", 0], ["y", 130], ["height", 120], ["width", SCREEN_W], ["text", "Install now"], ["onClick", "UpgradeConfirm(1)"], ["backgroundColor", "#FF333333"], ["textColor", WHITE], ["font", "normal"]])}/></popupStyle>`,
+    full("upgradeBrainConfirm", line(300, "Brain update") + bigBtn(600, "Cancel", "HidePopup()")),
+    full("upgradeBrainFailed", line(300, "Brain update failed") + bigBtn(600, "Close", "HidePopup()")),
+    full("BrainUpgrading", line(300, "Brain update running") +
+      `<progressBar${attrs([["id", "UpgradeProgress"], ["progressBarColor", WHITE], ["backgroundColor", BLACK], ["frameColor", WHITE], ["x", 15], ["y", 600], ["height", 10], ["width", 450], ["value", "[[tr2.BrainUpgradeProgress]]"]])}/>`),
+    full("upgradeBrainVersionCheck", line(300, "Checking versions") + bigBtn(600, "Close", "HidePopup()")),
+  ].join("");
 }
 
 function renderPowerPopup(): string {
@@ -375,9 +438,16 @@ const HEADER_XML =
   `<image id="Wifi" contentId="wifiIcon.png" x="439" y="6" hidden="[[tr2.wifi_icon_hidden]]" activeFrame="[[tr2.wifi_rssi_state]]"/>` +
   `</header>`;
 
-const FONTS_XML = `<font-styles>${FONT_TABLE.map(([name, size, file]) => `<font-style${attrs([["size", size], ["file", file], ["name", name]])}/>`).join("")}</font-styles>`;
+// The icon fonts are not offered to config screens, but the firmware's own popups and lists use
+// "symbol" (e.g. overscrollIconFont), so they are declared like on stock.
+const ICON_FONTS: ReadonlyArray<readonly [string, number, string]> = [
+  ["symbol", 58, "streamline-app-selection.ttf"],
+  ["smallsymbol", 30, "streamline-app-selection.ttf"],
+];
+const FONTS_XML = `<font-styles>${[...FONT_TABLE, ...ICON_FONTS].map(([name, size, file]) => `<font-style${attrs([["size", size], ["file", file], ["name", name]])}/>`).join("")}</font-styles>`;
 
 function guiConfigXml(start: string): string {
+  start = xmlIdFor(start)(start);
   return `<guiConfig${attrs([
     ["volumePopupTimeout", 2000], ["touchRegionModificator", 15], ["dotColor", "#B0AFAFAF"], ["dotActiveColor", "#B0FFFFFF"],
     ["dotDistance", 20], ["dotRadius", 6], ["dotYPos", 780], ["listDampingFactor", 400], ["listAccelerationFactor", 0.55], ["startScreenId", start],
@@ -386,12 +456,12 @@ function guiConfigXml(start: string): string {
 
 /** The body of the doc without projectId in appConfig (the id is derived from it). */
 function guiBody(cfg: GuiConfig): { before: string; after: string } {
-  const start = cfg.startScreen ?? cfg.screens[0]!.id;
+  const start = startOf(cfg);
   const screens = cfg.screens.map((s, i) => renderScreen(cfg, s, i, start)).join("");
   const settings = cfg.settingsScreen !== false ? renderSettings(start) : "";
   return {
     before: `<doc>${KEYPAD_XML}${HEADER_XML}${guiConfigXml(start)}`,
-    after: `${FONTS_XML}${renderPowerPopup()}${screens}${settings}</doc>`,
+    after: `${FONTS_XML}${renderPowerPopup()}${renderFirmwarePopups()}${renderLoading()}${screens}${settings}</doc>`,
   };
 }
 
@@ -427,13 +497,15 @@ export function buildGuiXml(cfg: GuiConfig): string {
  * The `guidata_xml` document: the version check the remote runs after each wake-up. Throws
  * without a tr2version (config value, see `resolveTr2Version`) or a brainHostname: both are
  * compared by the remote and a wrong guess starts a firmware upgrade or rewrites its config.
+ * Always carries the empty `screenContent` of the nested `active` screen, like stock cp6; without
+ * it the remote reboots in a loop after loading.
  */
 export function buildGuiDataXml(cfg: GuiConfig, opts: { brainHostname?: string } = {}): string {
   validateGuiConfig(cfg);
   if (cfg.tr2version === undefined) throw new GuiConfigError("gui config: tr2version is not set (use resolveTr2Version)");
   const host = opts.brainHostname ?? cfg.brainHostname;
   if (host === undefined) throw new GuiConfigError("gui config: brainHostname is not set");
-  return `<update><version${attrs([["tr2version", cfg.tr2version], ["projectId", resolveProjectId(cfg)], ["brainHostname", host.toLowerCase()]])}></version></update>`;
+  return `<update><version${attrs([["tr2version", cfg.tr2version], ["projectId", resolveProjectId(cfg)], ["brainHostname", host.toLowerCase()]])}></version><screenContent id="${ACTIVE_SCREEN_ID}"></screenContent></update>`;
 }
 
 // ---- default config and loading -------------------------------------------------------

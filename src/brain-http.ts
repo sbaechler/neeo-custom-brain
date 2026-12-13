@@ -128,7 +128,13 @@ export function createBrainRouter(o: BrainRouterOptions): BrainRouter {
       const m = /^\/(?:tr2firmware|[0-9a-f]{40})\/([A-Za-z0-9_.]+)$/.exec(path);
       if (m && TR2_FILES.has(m[1]!)) {
         const f = Bun.file(join(o.tr2Dir, m[1]!));
-        if (await f.exists()) return new Response(f);
+        // Not new Response(f): Bun then sends lower-case header names (content-length), and the
+        // remote's HTTP client does not accept them (it kept re-fetching neeo.xml, "Failed to get
+        // pending NEEO Remote firmware"). Explicit headers keep the Content-Length spelling.
+        if (await f.exists()) {
+          const type = m[1] === "neeo.xml" ? "text/xml" : "application/octet-stream";
+          return new Response(await f.bytes(), { headers: { "Content-Type": type } });
+        }
       }
     }
 

@@ -141,6 +141,15 @@ This effectively turns the NEEO Remote into an open, fully native, and highly re
 
 `src/gui.ts` builds `gui_xml` and `guidata_xml` from a small typed config, so the server runs with no stock Brain. It is opt-in: `NEEO_GUI_CONFIG=<json>` (a `GuiConfig`), or `NEEO_GUI=generated` for a placeholder "Home Assistant" screen whose buttons only log. Setting only one of `NEEO_GUI_XML`/`NEEO_GUIDATA_XML` in generated mode is a startup error (the projectIds would differ). Order of answers per document: captured file (`NEEO_GUI_XML`/`NEEO_GUIDATA_XML`), generator, `NEEO_UPSTREAM` proxy, 404 (see the README). **Not yet tested on a live remote.**
 
+### Rules the remote enforces
+
+Found by bisecting against a stock gui_xml on 2026-12-13 (every generated document had failed with "Failed to load interface"):
+
+- The start screen (`<guiConfig startScreenId=...>`) must have the id `0`. With any other id the remote aborts; the same document with the screen renamed to `0` (and every `ChangeScreen('<id>',...)` reference) loads. The generator maps the start screen to `0` in one place (`xmlIdFor` in `src/gui.ts`); config ids stay free, except that `0` is reserved for the start screen.
+- Screens and popups the firmware selects by name must exist: screen `loading` with loader `loadingProgress`; the popups `blocking`, `message`, `messageOkReboot`, `charging_screen`, `UpgradeConfirm`, `upgradeBrainConfirm`, `upgradeBrainFailed`, `BrainUpgrading`, `upgradeBrainVersionCheck`; and the empty nested screen `active` (`type="Custom" x="0" y="0" width="480" height="250" layer="1"`) inside the start screen. These ids are reserved. The icon fonts `symbol` and `smallsymbol` are declared as well.
+- guidata must carry the empty `<screenContent id="active"></screenContent>` right after `</version>`, as stock cp6 always sends. Without it the remote loads gui_xml and guidata and then reboots in a loop (found 2026-12-13).
+- Firmware files (`neeo.xml`, `*.bin`) must be served with standard-cased headers (`Content-Type`, `Content-Length`). Bun's `new Response(Bun.file(...))` sends lower-case names, which the remote's HTTP client does not accept, so `brain-http.ts` sets the headers explicitly.
+
 ### What the remote needs (findings and sources)
 
 Sources: the Brain's cp6 (`re/brain/opt/cp6/cp6.js`, `filerepo/tr2/*.tpl.xml`) and strings of the remote firmware `re/brain/opt/tr2/neeo_release.bin` 0.53.8. Both are read-only references and gitignored; our templates are written from the structure, not copied.

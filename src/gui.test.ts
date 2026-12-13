@@ -18,6 +18,10 @@ import {
   usedActionIds,
   validateGuiConfig,
   HARDWARE_KEYS,
+  START_SCREEN_XML_ID,
+  FIRMWARE_POPUP_IDS,
+  LOADING_SCREEN_ID,
+  ACTIVE_SCREEN_ID,
   type GuiConfig,
 } from "./gui.ts";
 import { allElements, parseXml } from "./xml-lite.ts";
@@ -59,7 +63,7 @@ describe("generated gui_xml structure", () => {
     expect(doc.name).toBe("doc");
     const names = doc.children.map((c) => c.name);
     expect(names.slice(0, 5)).toEqual(["keypadMapping", "header", "guiConfig", "appConfig", "font-styles"]);
-    expect(names.filter((n) => n === "screen").length).toBe(cfg.screens.length + 1); // + settings
+    expect(names.filter((n) => n === "screen").length).toBe(cfg.screens.length + 2); // + settings, loading
     expect(top("popupStyle")[0]!.attrs.id).toBe("PowerOffConfirm");
   });
 
@@ -107,9 +111,9 @@ describe("generated gui_xml structure", () => {
       ...defaultGuiConfig(),
       keys: { OK: { onPress: "ha-mute" }, VOLUP: { onPress: "ha-vol-up" } },
     };
-    const screen = parseXml(buildGuiXml(c)).children.find((s) => s.name === "screen" && s.attrs.id === "home")!;
+    const screen = parseXml(buildGuiXml(c)).children.find((s) => s.name === "screen" && s.attrs.id === "0")!;
     const keys = Object.fromEntries(screen.children.filter((k) => k.name === "key").map((k) => [k.attrs.id, k.attrs]));
-    expect(keys.HOME).toMatchObject({ onPress: "ChangeScreen('home',-1)" });
+    expect(keys.HOME).toMatchObject({ onPress: "ChangeScreen('0',-1)" }); // start screen is "0" in the XML
     expect(keys.POWER).toMatchObject({ onLongPress: "ShowPopup('PowerOffConfirm')" });
     expect(keys.MENU).toMatchObject({ onPress: "ChangeScreen('settings',1)" });
     expect(keys.OK).toMatchObject({ onPress: "TriggerAction('ha-mute')" });
@@ -123,11 +127,77 @@ describe("generated gui_xml structure", () => {
       actions: {},
       settingsScreen: false,
     };
-    const screens = parseXml(buildGuiXml(c)).children.filter((s) => s.name === "screen");
+    const screens = parseXml(buildGuiXml(c)).children.filter((s) => s.name === "screen" && s.attrs.id !== LOADING_SCREEN_ID);
     expect(screens.map((s) => s.attrs.collection)).toEqual(["1/3", "2/3", "3/3"]);
     expect(screens[0]!.attrs.onSlideToRight).toBeUndefined();
-    expect(screens[1]!.attrs).toMatchObject({ onSlideToLeft: "ChangeScreen('c',1)", onSlideToRight: "ChangeScreen('a',-1)" });
+    expect(screens[0]!.attrs.id).toBe("0"); // "a" is the start screen
+    expect(screens[0]!.attrs.onSlideToLeft).toBe("ChangeScreen('b',1)");
+    expect(screens[1]!.attrs).toMatchObject({ onSlideToLeft: "ChangeScreen('c',1)", onSlideToRight: "ChangeScreen('0',-1)" });
     expect(screens.length).toBe(3); // no settings screen
+  });
+});
+
+describe("rules the remote enforces (found against a stock gui_xml)", () => {
+  const multi: GuiConfig = {
+    screens: [
+      { id: "home", elements: [{ type: "button", text: "go", onClick: { screen: "other" } }, { type: "button", text: "again", onClick: { screen: "home" } }] },
+      { id: "other", elements: [{ type: "button", text: "back", onClick: { screen: "home", direction: -1 } }] },
+    ],
+    actions: {},
+  };
+  const refs = (xml: string) => allElements(parseXml(xml)).flatMap((el) => Object.values(el.attrs).flatMap((v) => [...v.matchAll(/ChangeScreen\('([^']*)'/g)].map((m) => m[1]!)));
+
+  test("the start screen has id 0 and every reference to it uses 0", () => {
+    const xml = buildGuiXml(multi);
+    const doc = parseXml(xml);
+    expect(START_SCREEN_XML_ID).toBe("0");
+    expect(doc.children.find((c) => c.name === "guiConfig")!.attrs.startScreenId).toBe("0");
+    const ids = doc.children.filter((c) => c.name === "screen").map((s) => s.attrs.id);
+    expect(ids).toContain("0");
+    expect(ids).toContain("other");
+    expect(ids).not.toContain("home");
+    expect(xml).not.toContain("'home'");
+    expect(xml).not.toContain('"home"');
+    const r = refs(xml);
+    expect(r).toContain("0");
+    expect(r).toContain("other");
+    expect(r).not.toContain("home");
+  });
+
+  test("a non-first startScreen is mapped too, the first screen keeps its id", () => {
+    const xml = buildGuiXml({ ...multi, startScreen: "other" });
+    const doc = parseXml(xml);
+    expect(doc.children.find((c) => c.name === "guiConfig")!.attrs.startScreenId).toBe("0");
+    const ids = doc.children.filter((c) => c.name === "screen").map((s) => s.attrs.id);
+    expect(ids).toContain("home");
+    expect(ids).not.toContain("other");
+    expect(refs(xml)).not.toContain("other");
+    // settings BACK goes to the start screen
+    expect(doc.children.find((c) => c.name === "screen" && c.attrs.id === "settings")!.children.find((c) => c.attrs.id === "BACK")!.attrs.onPress).toBe("ChangeScreen('0',-1)");
+  });
+
+  test("a start screen configured as 0 is fine; another screen named 0 or active is rejected", () => {
+    expect(() => buildGuiXml({ screens: [{ id: "0", elements: [] }], actions: {} })).not.toThrow();
+    expect(() => buildGuiXml({ screens: [{ id: "a", elements: [] }, { id: "0", elements: [] }], actions: {} })).toThrow(/reserved/);
+    expect(() => buildGuiXml({ screens: [{ id: "a", elements: [] }, { id: "active", elements: [] }], actions: {} })).toThrow(/reserved/);
+    expect(() => buildGuiXml({ screens: [{ id: "active", elements: [] }], actions: {} })).toThrow(/reserved/);
+  });
+
+  test("the start screen holds the empty nested screen 'active'", () => {
+    const start = parseXml(buildGuiXml(multi)).children.find((c) => c.name === "screen" && c.attrs.id === "0")!;
+    const nested = start.children.filter((c) => c.name === "screen");
+    expect(nested).toHaveLength(1);
+    expect(nested[0]!.attrs).toEqual({ id: ACTIVE_SCREEN_ID, type: "Custom", x: "0", y: "0", width: "480", height: "250", layer: "1" });
+    expect(nested[0]!.children).toHaveLength(0);
+  });
+
+  test("firmware-named popups and the loading screen exist exactly once", () => {
+    const doc = parseXml(buildGuiXml(multi));
+    const count = (name: string, id: string) => doc.children.filter((c) => c.name === name && c.attrs.id === id).length;
+    for (const id of FIRMWARE_POPUP_IDS) expect(count("popupStyle", id)).toBe(1);
+    expect(count("screen", LOADING_SCREEN_ID)).toBe(1);
+    const loading = doc.children.find((c) => c.name === "screen" && c.attrs.id === LOADING_SCREEN_ID)!;
+    expect(loading.children.filter((c) => c.name === "loader" && c.attrs.id === "loadingProgress")).toHaveLength(1);
   });
 });
 
@@ -175,6 +245,9 @@ describe("escaping and validation", () => {
     bad({ startScreen: "nope" }, /startScreen/);
     bad({ screens: [{ id: "a", elements: [] }, { id: "a", elements: [] }] , actions: {} }, /duplicate/);
     bad({ screens: [{ id: "settings", elements: [] }], actions: {} }, /reserved/);
+    bad({ screens: [{ id: "a", elements: [] }, { id: "0", elements: [] }], actions: {} }, /reserved/);
+    bad({ screens: [{ id: "a", elements: [] }, { id: "active", elements: [] }], actions: {} }, /reserved/);
+    bad({ screens: [{ id: "loading", elements: [] }], actions: {} }, /reserved/);
     bad({ screens: [{ id: "a", elements: [{ type: "button", text: "x", onClick: { screen: "zzz" } }] }], actions: {} }, /unknown screen/);
     bad({ screens: [{ id: "a", elements: [], keys: { BOGUS: {} } as never }], actions: {} }, /unknown hardware key/);
     bad({ screens: [{ id: "a", columns: 9, elements: [] }], actions: {} }, /columns/);
@@ -220,10 +293,15 @@ describe("byte format", () => {
     expect(resolveProjectId({ ...cfg, projectId: "7" })).toBe("7");
   });
 
-  test("guidata_xml: <update><version/></update>, projectId equals gui_xml's, tr2version and brainHostname are required, never guessed", () => {
+  test("guidata_xml: <update><version/><screenContent id=active/></update>, projectId equals gui_xml's, tr2version and brainHostname are required, never guessed", () => {
     const data = parseXml(buildGuiDataXml({ ...cfg, tr2version: "0.53.8" }, { brainHostname: "NEEO-F0174939" }));
     expect(data.name).toBe("update");
-    expect(data.children.map((c) => c.name)).toEqual(["version"]);
+    expect(data.children.map((c) => c.name)).toEqual(["version", "screenContent"]);
+    const sc = data.children.filter((c) => c.name === "screenContent");
+    expect(sc.length).toBe(1);
+    expect(sc[0]!.attrs).toEqual({ id: "active" });
+    expect(sc[0]!.children).toEqual([]);
+    expect(buildGuiDataXml({ ...cfg, tr2version: "0.53.8", brainHostname: "neeo-x" })).toContain('</version><screenContent id="active"></screenContent></update>');
     const gui = parseXml(buildGuiXml(cfg)).children.find((c) => c.name === "appConfig")!;
     expect(data.children[0]!.attrs).toEqual({ tr2version: "0.53.8", projectId: gui.attrs.projectId!, brainHostname: "neeo-f0174939" });
     expect(parseXml(buildGuiDataXml({ ...cfg, tr2version: "0.54.0", brainHostname: "neeo-x" })).children[0]!.attrs.tr2version).toBe("0.54.0");
@@ -264,7 +342,7 @@ describe("byte format", () => {
   test("font-styles carry the functional values from our own table", () => {
     const fonts = parseXml(buildGuiXml(cfg)).children.find((c) => c.name === "font-styles")!.children;
     expect(fonts.map((f) => [f.attrs.name, f.attrs.file, f.attrs.size])).toContainEqual(["normal", "fontbold.ttf", "23"]);
-    expect(fonts).toHaveLength(6);
+    expect(fonts).toHaveLength(8); // 6 for config screens + the icon fonts symbol/smallsymbol the firmware uses
   });
 
   test("served as text/xml, plain or gzip; gunzip gives back the identical bytes", async () => {

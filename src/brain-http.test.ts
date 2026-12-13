@@ -117,3 +117,36 @@ test("guilogger POST is accepted and logged", async () => {
   expect(lines[0]).toContain("oops line");
   expect(await r(new Request("http://b/guilogger/tr2/other", { method: "POST", body: "x" }))).toBeUndefined();
 });
+
+test("neeo.xml is served with Content-Length and text/xml", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "tr2-"));
+  writeFileSync(join(dir, "neeo.xml"), "<fw/>");
+  const r = createBrainRouter({ ...base, hasUpstream: false, tr2Dir: dir });
+  const res = (await r(get("/tr2firmware/neeo.xml")))!;
+  expect(res.headers.get("Content-Type")).toBe("text/xml");
+  expect(await res.text()).toBe("<fw/>");
+
+  // The casing on the wire is what matters (the remote rejects lower-case names), and
+  // `res.headers` is case-insensitive, so also read the raw response head from a real server.
+  const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: async (req) => (await r(req)) ?? new Response("no", { status: 404 }) });
+  try {
+    const raw = await new Promise<string>((resolve, reject) => {
+      let buf = "";
+      Bun.connect({
+        hostname: "127.0.0.1",
+        port: server.port,
+        socket: {
+          open(s) { s.write("GET /tr2firmware/neeo.xml HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"); },
+          data(_s, d) { buf += new TextDecoder().decode(d); },
+          close() { resolve(buf); },
+          error(_s, e) { reject(e); },
+        },
+      }).catch(reject);
+    });
+    const head = raw.split("\r\n\r\n")[0]!;
+    expect(head).toContain("Content-Length: 5");
+    expect(head).toMatch(/Content-Type: text\/xml/);
+  } finally {
+    server.stop(true);
+  }
+});
