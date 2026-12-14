@@ -3,6 +3,7 @@
 // so that reply doubles as the ack and a missing one triggers a retry (same message ID, so
 // the remote's own dedup keeps it idempotent).
 import { TYPE, hex, parse } from "./coap.ts";
+import { canonicalIPv6 } from "./ipv6.ts";
 import { buildPush } from "./coap-bridge.ts";
 import type { UdpTransport } from "./coap-transport.ts";
 
@@ -23,8 +24,8 @@ export interface PushOptions {
   log?: (line: string) => void;
 }
 
-/** Remote addresses are compared lower-cased and without a zone id. */
-export const normAddr = (a: string) => a.toLowerCase().replace(/%.*$/, "");
+/** Remote addresses are compared in RFC 5952 form (Bun reports `:0:` where callers write `::`), without zone id. */
+export const normAddr = (a: string) => canonicalIPv6(a);
 
 interface Pending {
   mid: number;

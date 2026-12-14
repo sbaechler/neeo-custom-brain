@@ -3,6 +3,7 @@ import { inflateSync } from "node:zlib";
 import { CODE, TYPE, hex, parse, serialize, uriPathOption, uriQueryOption } from "./coap.ts";
 import { CoapEngine, MAX_PUSH_PAYLOAD, type HandlerResult } from "./coap-bridge.ts";
 import { ShortUrlTable, answerForTr2, createCoapHandler, toAscii, type NeeoLinkCommand } from "./coap-handlers.ts";
+import { canonicalIPv6 } from "./ipv6.ts";
 import { PushClient } from "./coap-push.ts";
 import { CoapServer, RemoteRegistry } from "./coap-server.ts";
 import type { TransportFactory, TransportOptions, UdpTransport } from "./coap-transport.ts";
@@ -48,7 +49,7 @@ test("CoapServer: CON request gets a piggybacked ACK sent back to the source, re
   expect([m.type, m.messageId, m.code]).toEqual([TYPE.ACK, 0x10, CODE.CONTENT]);
   expect(hex(m.token)).toBe("07");
   expect(dec.decode(m.payload)).toBe("<c>x/y</c>");
-  expect(srv.registry.latest()?.addr).toBe(R);
+  expect(srv.registry.latest()?.addr).toBe(canonicalIPv6(R));
   expect(srv.registry.get(R.toUpperCase() + "%tun0")?.requests).toBe(1);
   srv.stop();
   expect(net.socks.every((s) => s.closed)).toBe(true);
@@ -189,6 +190,17 @@ test("push succeeds on a later try; replies from other hosts or ports are ignore
   const res = await p;
   expect(res).toMatchObject({ ok: true, attempts: 2 });
   expect(sent.length).toBe(2);
+});
+
+test("push matches a reply whose sender is reported in RFC 5952 form (`:0:` instead of `::`)", async () => {
+  const sent: number[] = [];
+  const pc = new PushClient({ send: () => void sent.push(1) }, { backoffMs: [200, 200, 200] });
+  const p = pc.push("fdf0:1749:39ca::215:8d00:cd:db8a");
+  await Bun.sleep(5);
+  pc.onData(serialize({ type: TYPE.NON, code: CODE.CONTENT, messageId: 4242 }), 5683, "fdf0:1749:39ca:0:215:8d00:cd:db8a");
+  const res = await p;
+  expect(res).toMatchObject({ ok: true, attempts: 1, reply: "NON 2.05" });
+  expect(sent.length).toBe(1);
 });
 
 test("push rejects an oversized payload (> 980 bytes compressed) before sending", async () => {
