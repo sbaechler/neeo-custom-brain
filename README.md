@@ -55,6 +55,31 @@ NEEO_GUI_XML=./gui.xml NEEO_GUIDATA_XML=./guidata.xml NEEO_ZEROCONF=./zeroconf.j
   COAP_LISTEN_ADDR=:: bun server.ts
 ```
 
+## IR sending
+
+The radio chip (JN5168) has a REST API that sends IR. With both variables set, this server exposes it:
+
+| Variable | Meaning |
+|---|---|
+| `NEEO_IR_CODES` | Path to the IR code JSON file (below). |
+| `NEEO_JN_URL` | Base URL of the chip's REST API, e.g. `http://[<ipv6>]:8080`. |
+
+If either is unset, the feature is off and the startup log says so (`[ir] disabled`).
+
+The code file is generated locally from your own stock project backup. It holds your real codes: keep it out of git (`data/` is gitignored) and never commit it. Shape:
+
+```json
+{ "source": "...", "devices": { "<device>": { "room": "", "manufacturer": "", "model": "", "type": "", "codeset": null,
+  "commands": { "<COMMAND NAME>": [ { "ir": [ { "f": 38000, "c": 1, "o": 1, "s": [10, 20, 30, 40] } ] }, { "waitMs": 100 } ] } } } }
+```
+
+Each `ir` code needs an even number of values, a positive odd offset `o` below the value count, and `f > 0` (the stock rules); the file is validated at startup and a bad entry stops the server with its path. A `waitMs` step pauses before the next step.
+
+* `GET /ir` lists `[{device, room, manufacturer, model, commands}]`.
+* `POST /ir/<device>/<command>` (URL-encoded, e.g. `/ir/AV%20Receiver/VOLUME%20UP`) sends the command: 200 with `{ok: true}`, 404 for an unknown device or command, 502 with `failed: {step, code, status, attempts}` when the chip refuses. The chip's 503 (busy) and network errors are retried twice; 4xx are not. All sends go through one queue, so commands never interleave.
+
+Code: `src/ir.ts`, tests `src/ir.test.ts`.
+
 ## Connecting the Remote to the Custom Server
 
 Since the NEEO Remote relies on a proprietary 6LoWPAN connection to discover the Brain's IP address (rather than just using mDNS), the easiest way to connect it to your custom emulator is by using an undocumented endpoint on the **Original NEEO Brain**.
