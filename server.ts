@@ -8,6 +8,7 @@ import { ShortUrlTable, createCoapHandler } from './src/coap-handlers.ts';
 import { loadZeroconfConfig, withZeroconf } from './src/zeroconf.ts';
 import { UnknownPathLog, createBrainRouter, patchCapturedGuiXml, patchGuidataXml } from './src/brain-http.ts';
 import { startUdpCommandServer, type CommandHook } from './src/commands.ts';
+import { createIrCommandHook } from './src/ir-actions.ts';
 import { IrSender, IrService, createIrRouter, loadIrCodes } from './src/ir.ts';
 import { buildGuiDataXml, buildGuiXml, defaultGuiConfig, loadGuiConfig, resolveTr2Version, assertNotMixed, usedActionIds, type GuiConfig } from './src/gui.ts';
 
@@ -94,8 +95,25 @@ if (process.env.NEEO_GUI_CONFIG || process.env.NEEO_GUI === 'generated') {
   console.log(`[gui] generated gui_xml/guidata_xml from ${process.env.NEEO_GUI_CONFIG ?? 'the placeholder config'} (${guiConfig.screens.length} screens, ${usedActionIds(guiConfig).length} actions, neeolink=${guiConfig.neeolink}, tr2version=${guiConfig.tr2version})`);
 }
 
-// TODO(HA): forward NEEOlink commands to Home Assistant; until then they are only logged.
-const commandHook: CommandHook | undefined = undefined;
+// NEEOlink command hook. Set by the IR block below when IR is enabled (`ir/<device>/<command>` targets).
+// TODO(HA): forward the other targets to Home Assistant; until then they fall through (forwarded over HTTP / dropped).
+let commandHook: CommandHook | undefined;
+
+// IR sending through the radio chip's REST API. Needs both:
+//   NEEO_IR_CODES  JSON file of IR codes (generated locally from your own stock project backup, never committed)
+//   NEEO_JN_URL    base URL of the chip's REST API, e.g. http://[<ipv6>]:8080
+// Routes: GET /ir, POST /ir/<device>/<command> (docs: README "IR sending").
+let irRouter: ReturnType<typeof createIrRouter> | undefined;
+if (process.env.NEEO_IR_CODES && process.env.NEEO_JN_URL) {
+  new URL(process.env.NEEO_JN_URL); // fail early on a malformed value
+  const irCodes = await loadIrCodes(process.env.NEEO_IR_CODES);
+  const irService = new IrService(irCodes, new IrSender({ baseUrl: process.env.NEEO_JN_URL }));
+  irRouter = createIrRouter(irService);
+  commandHook = createIrCommandHook(irService, (l) => console.log(l));
+  console.log(`[ir] enabled: ${Object.keys(irCodes.devices).length} devices from ${process.env.NEEO_IR_CODES}, chip at ${process.env.NEEO_JN_URL}`);
+} else {
+  console.log('[ir] disabled (set NEEO_IR_CODES and NEEO_JN_URL)');
+}
 
 let coap: RelayLink | undefined;
 if (process.env.COAP_RELAY_HOST) {
@@ -179,20 +197,6 @@ if (process.env.NEEO_UDP !== '0') {
   } catch (e: any) {
     console.error(`[udp] cannot bind command socket: ${e.message}`);
   }
-}
-
-// IR sending through the radio chip's REST API. Needs both:
-//   NEEO_IR_CODES  JSON file of IR codes (generated locally from your own stock project backup, never committed)
-//   NEEO_JN_URL    base URL of the chip's REST API, e.g. http://[<ipv6>]:8080
-// Routes: GET /ir, POST /ir/<device>/<command> (docs: README "IR sending").
-let irRouter: ReturnType<typeof createIrRouter> | undefined;
-if (process.env.NEEO_IR_CODES && process.env.NEEO_JN_URL) {
-  new URL(process.env.NEEO_JN_URL); // fail early on a malformed value
-  const irCodes = await loadIrCodes(process.env.NEEO_IR_CODES);
-  irRouter = createIrRouter(new IrService(irCodes, new IrSender({ baseUrl: process.env.NEEO_JN_URL })));
-  console.log(`[ir] enabled: ${Object.keys(irCodes.devices).length} devices from ${process.env.NEEO_IR_CODES}, chip at ${process.env.NEEO_JN_URL}`);
-} else {
-  console.log('[ir] disabled (set NEEO_IR_CODES and NEEO_JN_URL)');
 }
 
 let requestCounter = 0;

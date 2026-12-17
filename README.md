@@ -80,6 +80,31 @@ Each `ir` code needs an even number of values, a positive odd offset `o` below t
 
 Code: `src/ir.ts`, tests `src/ir.test.ts`.
 
+### Binding remote keys and buttons to IR
+
+With IR enabled, a generated GUI config (`NEEO_GUI_CONFIG`) can send IR directly. An action target of the form `ir/<device>/<command>` (URL-encoded segments, same names as `GET /ir`) is sent through the radio chip when the remote triggers it, over CoAP, `GET /shorturl/<id>` and UDP 3201 alike. Other targets are not affected.
+
+```json
+{
+  "screens": [
+    { "id": "home", "title": "Home",
+      "elements": [ { "type": "button", "text": "Louder", "onClick": "denon-vol-up" } ] }
+  ],
+  "keys": {
+    "VOLUP":   { "onPress": "denon-vol-up" },
+    "VOLDOWN": { "onPress": "denon-vol-down" },
+    "MUTE":    { "onPress": "denon-mute" }
+  },
+  "actions": {
+    "denon-vol-up":   "ir/AV%20Receiver/VOLUME%20UP",
+    "denon-vol-down": "ir/AV%20Receiver/VOLUME%20DOWN",
+    "denon-mute":     "ir/AV%20Receiver/MUTE%20TOGGLE"
+  }
+}
+```
+
+An unknown device or command (or a malformed target) is logged and answered with CoAP 4.04 (HTTP 404). When the remote asks for an answer (`?a`, and always on `/shorturl`), the reply waits for the chip: 2.04 (HTTP 200, empty body) on success, 5.02 (HTTP 502) when the chip refuses. Without `?a` (UDP) the command is sent in the background and the outcome only appears in the log (`ir    "<device>" "<command>" ok|fail`). Code: `src/ir-actions.ts`, tests `src/ir-actions.test.ts`.
+
 ## Connecting the Remote to the Custom Server
 
 Since the NEEO Remote relies on a proprietary 6LoWPAN connection to discover the Brain's IP address (rather than just using mDNS), the easiest way to connect it to your custom emulator is by using an undocumented endpoint on the **Original NEEO Brain**.
