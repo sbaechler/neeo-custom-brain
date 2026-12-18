@@ -129,10 +129,10 @@ describe("generated gui_xml structure", () => {
     };
     const screens = parseXml(buildGuiXml(c)).children.filter((s) => s.name === "screen" && s.attrs.id !== LOADING_SCREEN_ID);
     expect(screens.map((s) => s.attrs.collection)).toEqual(["1/3", "2/3", "3/3"]);
-    expect(screens[0]!.attrs.onSlideToRight).toBeUndefined();
+    expect(screens[0]!.attrs.onSlideToLeft).toBeUndefined();
     expect(screens[0]!.attrs.id).toBe("0"); // "a" is the start screen
-    expect(screens[0]!.attrs.onSlideToLeft).toBe("ChangeScreen('b',1)");
-    expect(screens[1]!.attrs).toMatchObject({ onSlideToLeft: "ChangeScreen('c',1)", onSlideToRight: "ChangeScreen('0',-1)" });
+    expect(screens[0]!.attrs.onSlideToRight).toBe("ChangeScreen('b',1)");
+    expect(screens[1]!.attrs).toMatchObject({ onSlideToRight: "ChangeScreen('c',1)", onSlideToLeft: "ChangeScreen('0',-1)" });
     expect(screens.length).toBe(3); // no settings screen
   });
 });

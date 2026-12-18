@@ -364,8 +364,9 @@ function renderScreen(cfg: GuiConfig, s: GuiScreen, index: number, start: string
   const open = `<screen${attrs([
     ["type", "Custom"], ["id", xid(s.id)],
     ["collection", n > 1 ? `${index + 1}/${n}` : undefined],
-    ["onSlideToLeft", next ? `ChangeScreen('${xid(next.id)}',1)` : undefined],
-    ["onSlideToRight", prev ? `ChangeScreen('${xid(prev.id)}',-1)` : undefined],
+    // A swipe to the right moves on to the next screen (checked on the remote); -1 slides back, 1 forward.
+    ["onSlideToRight", next ? `ChangeScreen('${xid(next.id)}',1)` : undefined],
+    ["onSlideToLeft", prev ? `ChangeScreen('${xid(prev.id)}',-1)` : undefined],
   ])}>`;
   // Only the start screen carries the empty nested screen the firmware fills from guidata.
   const active = s.id === start ? `<screen type="Custom" id="${ACTIVE_SCREEN_ID}" x="0" y="0" width="${SCREEN_W}" height="250" layer="1"/>` : "";
