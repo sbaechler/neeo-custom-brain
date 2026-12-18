@@ -82,7 +82,13 @@ describe('IrSender', () => {
     expect(await s.send(code())).toEqual({ ok: true, status: 200, attempts: 3 });
     expect(calls.map((c) => c.path)).toEqual(['/sendir', '/sendir', '/sendir']);
     expect(calls[0]!.ct).toBe('application/x-www-form-urlencoded');
-    expect(sleeps).toEqual([150, 150]);
+    expect(sleeps).toEqual([150, 300]); // exponential backoff
+  });
+  test('default: four retries with exponential backoff on 503', async () => {
+    const sleeps: number[] = [];
+    const s = new IrSender({ baseUrl: 'http://x', fetch: fakeFetch([503], []), sleep: async (m) => { sleeps.push(m); } });
+    expect(await s.send(code())).toEqual({ ok: false, status: 503, attempts: 5 });
+    expect(sleeps).toEqual([150, 300, 600, 1200]);
   });
   test('retries on network error', async () => {
     const s = new IrSender({ baseUrl: 'http://x', fetch: fakeFetch(['net', 200], []), sleep: noSleep });

@@ -137,7 +137,7 @@ export class IrSender {
   constructor(opts: IrSenderOptions) {
     this.baseUrl = opts.baseUrl.replace(/\/+$/, '');
     this.fetchFn = opts.fetch ?? fetch;
-    this.retries = opts.retries ?? 2;
+    this.retries = opts.retries ?? 4; // backoff 150+300+600+1200 ms
     this.retryDelayMs = opts.retryDelayMs ?? 150;
     this.sleep = opts.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
   }
@@ -169,7 +169,8 @@ export class IrSender {
         status = 0; // network error
       }
       if (attempts > this.retries) return { ok: false, status, attempts };
-      await this.sleep(this.retryDelayMs);
+      // 503 = the chip is still transmitting the previous code (a repeated frame can take ~0.5 s): back off.
+      await this.sleep(this.retryDelayMs * 2 ** (attempts - 1));
     }
   }
 

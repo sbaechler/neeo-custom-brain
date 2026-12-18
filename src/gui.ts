@@ -11,6 +11,7 @@
 import { readFileSync } from "fs";
 import { join } from "path";
 import { ShortUrlTable, toAscii } from "./coap-handlers.ts";
+import { SEQUENCE_NAME, parseSequence } from "./sequences.ts";
 
 export const HARDWARE_KEYS = ["MUTE", "HOME", "POWER", "VOLUP", "VOLDOWN", "BACK", "CHUP", "CHDOWN", "LEFT", "RIGHT", "UP", "DOWN", "OK", "MENU"] as const;
 export type HardwareKey = (typeof HARDWARE_KEYS)[number];
@@ -85,6 +86,8 @@ export interface GuiConfig {
   actions: Record<string, string>;
   /** Hardware key overrides for every screen. */
   keys?: KeyBindings;
+  /** Named IR sequences, run by an action target `seq/<name>`. Steps: `ir/<device>/<command>` or `wait/<ms>`. */
+  sequences?: Record<string, string[]>;
   /** Add the built-in settings screen (RELOAD) behind the MENU key (default true). */
   settingsScreen?: boolean;
 }
@@ -227,6 +230,23 @@ export function validateGuiConfig(cfg: GuiConfig): void {
   for (const id of Object.keys(cfg.actions)) {
     if (!ID.test(id)) bad(`action id ${JSON.stringify(id)} must match ${ID}`);
     if (typeof cfg.actions[id] !== "string" || cfg.actions[id] === "") bad(`action "${id}" needs a target string`);
+  }
+  if (cfg.sequences !== undefined) {
+    if (cfg.sequences === null || typeof cfg.sequences !== "object" || Array.isArray(cfg.sequences)) bad('"sequences" must be an object (name -> steps)');
+    for (const [name, steps] of Object.entries(cfg.sequences)) {
+      if (!SEQUENCE_NAME.test(name)) bad(`sequence name ${JSON.stringify(name)} must match ${SEQUENCE_NAME}`);
+      try {
+        parseSequence(steps);
+      } catch (e) {
+        bad(`sequence "${name}": ${(e as Error).message}`);
+      }
+    }
+  }
+  for (const [id, target] of Object.entries(cfg.actions)) {
+    if (typeof target === "string" && target.startsWith("seq/")) {
+      const name = target.slice(4);
+      if (!cfg.sequences || !Object.hasOwn(cfg.sequences, name)) bad(`action "${id}": unknown sequence ${JSON.stringify(name.slice(0, 40))}`);
+    }
   }
   for (const id of usedActionIds(cfg)) {
     if (!ID.test(id)) bad(`action id ${JSON.stringify(id)} must match ${ID}`);

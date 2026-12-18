@@ -145,3 +145,105 @@ describe("gui config", () => {
     expect(shortUrlsFromConfig(cfg).get("denon-vol-up")).toBe("ir/AV%20Receiver/VOLUME%20UP");
   });
 });
+
+describe("sequences", () => {
+  const SEQ = {
+    tv: ["ir/TV/POWER%20ON", "wait/5000", "ir/AV%20Receiver/INPUT%20TV", "wait/200", "ir/TV/MUTE"],
+  };
+  function seqFake(
+    handler: (d: string, c: string) => Promise<TriggerResult> | TriggerResult = (device, command) => ({ device, command, ok: true }),
+    sequences: Record<string, string[]> = SEQ,
+  ) {
+    const events: string[] = [];
+    const logs: string[] = [];
+    const service = { trigger: async (d: string, c: string) => (events.push(`ir:${d}/${c}`), handler(d, c)) };
+    const sleep = async (ms: number) => void events.push(`wait:${ms}`);
+    return { events, logs, hook: createIrCommandHook(service, (l) => logs.push(l), { sequences, sleep }) };
+  }
+
+  test("runs steps strictly in order including waits, answers 2.04 and logs start/steps/done", async () => {
+    const f = seqFake();
+    expect(await f.hook(cmd("seq/tv"))).toEqual({ code: CODE.CHANGED });
+    expect(f.events).toEqual(["ir:TV/POWER ON", "wait:5000", "ir:AV Receiver/INPUT TV", "wait:200", "ir:TV/MUTE"]);
+    expect(f.logs[0]).toBe('seq   "tv" start');
+    expect(f.logs[1]).toBe('ir    "TV" "POWER ON" ok');
+    expect(f.logs[f.logs.length - 1]).toBe('seq   "tv" done ok (0 failed)');
+  });
+
+  test("waits for the previous ir step before the next one starts", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const f = seqFake(async (device, command) => (command === "POWER ON" && (await gate), { device, command, ok: true }));
+    const p = f.hook(cmd("seq/tv"));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(f.events).toEqual(["ir:TV/POWER ON"]);
+    release();
+    await p;
+    expect(f.events).toHaveLength(5);
+  });
+
+  test("continues after a failing or unknown step; wantsAnswer gives 5.02", async () => {
+    const f = seqFake((device, command) =>
+      command === "POWER ON" ? { device, command, ok: false, failed: { attempts: 3, status: 500 } as never }
+      : command === "INPUT TV" ? { error: "unknown-command", device, command }
+      : { device, command, ok: true });
+    expect(await f.hook(cmd("seq/tv"))).toEqual({ code: CODE.BAD_GATEWAY });
+    expect(f.events).toEqual(["ir:TV/POWER ON", "wait:5000", "ir:AV Receiver/INPUT TV", "wait:200", "ir:TV/MUTE"]);
+    expect(f.logs).toContain('seq   "tv" done fail (2 failed)');
+    expect(f.logs.some((l) => l.startsWith('ir    "TV" "POWER ON" fail'))).toBe(true);
+  });
+
+  test("a throwing send counts as a failed step and the sequence goes on", async () => {
+    const f = seqFake((d, c) => { if (c === "MUTE") throw new Error("boom"); return { device: d, command: c, ok: true }; });
+    expect((await f.hook(cmd("seq/tv")))?.code).toBe(CODE.BAD_GATEWAY);
+    expect(f.logs).toContain('seq   "tv" done fail (1 failed)');
+  });
+
+  test("without wantsAnswer answers 2.04 at once and runs in the background", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const f = seqFake(async (device, command) => (await gate, { device, command, ok: true }));
+    expect(await f.hook(cmd("seq/tv", false))).toEqual({ code: CODE.CHANGED });
+    expect(f.logs).toEqual(['seq   "tv" start']);
+    release();
+    await new Promise((r) => setTimeout(r, 0));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(f.logs[f.logs.length - 1]).toBe('seq   "tv" done ok (0 failed)');
+  });
+
+  test("unknown sequence gives 4.04 and a log line; malformed seq targets too", async () => {
+    const f = seqFake();
+    expect(await f.hook(cmd("seq/nope"))).toEqual({ code: CODE.NOT_FOUND });
+    expect(await f.hook(cmd("seq"))).toEqual({ code: CODE.NOT_FOUND });
+    expect(await f.hook(cmd("seq/tv/extra"))).toEqual({ code: CODE.NOT_FOUND });
+    expect(f.logs).toHaveLength(3);
+    expect(f.logs[0]).toContain("unknown sequence");
+    expect(f.events).toEqual([]);
+    const none = createIrCommandHook({ trigger: async () => ({ device: "", command: "", ok: true }) }, () => {});
+    expect(await none(cmd("seq/tv"))).toEqual({ code: CODE.NOT_FOUND });
+  });
+
+  test("a trigger while the same sequence runs is dropped (2.04, logged); other sequences and later runs work", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const f = seqFake(async (device, command) => (await gate, { device, command, ok: true }), { tv: ["ir/TV/POWER"], other: ["ir/X/Y"] });
+    const first = f.hook(cmd("seq/tv"));
+    expect(await f.hook(cmd("seq/tv"))).toEqual({ code: CODE.CHANGED });
+    expect(await f.hook(cmd("seq/tv", false))).toEqual({ code: CODE.CHANGED });
+    expect(f.logs.filter((l) => l === 'seq   "tv" dropped (running)')).toHaveLength(2);
+    const other = f.hook(cmd("seq/other", false));
+    expect(await other).toEqual({ code: CODE.CHANGED });
+    release();
+    expect(await first).toEqual({ code: CODE.CHANGED });
+    expect(f.events.filter((e) => e === "ir:TV/POWER")).toHaveLength(1);
+    expect(await f.hook(cmd("seq/tv"))).toEqual({ code: CODE.CHANGED });
+    expect(f.events.filter((e) => e === "ir:TV/POWER")).toHaveLength(2);
+  });
+
+  test("ir/ targets behave as before when sequences are configured", async () => {
+    const f = seqFake();
+    expect(await f.hook(cmd("ir/TV/MUTE"))).toEqual({ code: CODE.CHANGED });
+    expect(await f.hook(cmd("ir/TV"))).toEqual({ code: CODE.NOT_FOUND });
+    expect(await f.hook(cmd("other/x"))).toBeUndefined();
+  });
+});

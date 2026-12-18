@@ -76,7 +76,7 @@ The code file is generated locally from your own stock project backup. It holds 
 Each `ir` code needs an even number of values, a positive odd offset `o` below the value count, and `f > 0` (the stock rules); the file is validated at startup and a bad entry stops the server with its path. A `waitMs` step pauses before the next step.
 
 * `GET /ir` lists `[{device, room, manufacturer, model, commands}]`.
-* `POST /ir/<device>/<command>` (URL-encoded, e.g. `/ir/AV%20Receiver/VOLUME%20UP`) sends the command: 200 with `{ok: true}`, 404 for an unknown device or command, 502 with `failed: {step, code, status, attempts}` when the chip refuses. The chip's 503 (busy) and network errors are retried twice; 4xx are not. All sends go through one queue, so commands never interleave.
+* `POST /ir/<device>/<command>` (URL-encoded, e.g. `/ir/AV%20Receiver/VOLUME%20UP`) sends the command: 200 with `{ok: true}`, 404 for an unknown device or command, 502 with `failed: {step, code, status, attempts}` when the chip refuses. The chip's 503 (busy, still transmitting the previous code) and network errors are retried up to four times with backoff (150, 300, 600, 1200 ms); 4xx are not. All sends go through one queue, so commands never interleave.
 
 Code: `src/ir.ts`, tests `src/ir.test.ts`.
 
@@ -104,6 +104,32 @@ With IR enabled, a generated GUI config (`NEEO_GUI_CONFIG`) can send IR directly
 ```
 
 An unknown device or command (or a malformed target) is logged and answered with CoAP 4.04 (HTTP 404). When the remote asks for an answer (`?a`, and always on `/shorturl`), the reply waits for the chip: 2.04 (HTTP 200, empty body) on success, 5.02 (HTTP 502) when the chip refuses. Without `?a` (UDP) the command is sent in the background and the outcome only appears in the log (`ir    "<device>" "<command>" ok|fail`). Code: `src/ir-actions.ts`, tests `src/ir-actions.test.ts`.
+
+#### Sequences
+
+A top-level `sequences` object chains several steps behind one action. An action target `seq/<name>` runs the sequence `<name>`:
+
+```json
+{
+  "actions": { "watch-tv": "seq/watch-tv" },
+  "sequences": {
+    "watch-tv": [
+      "ir/TV/POWER%20ON",
+      "wait/5000",
+      "ir/AV%20Receiver/INPUT%20TV%20AUDIO"
+    ]
+  }
+}
+```
+
+* A step is `ir/<device>/<command>` (same format as an action target) or `wait/<ms>` (integer 1..30000). A sequence has 1..32 steps; names match `^[A-Za-z0-9_-]{1,40}$`. A sequence referenced by an action but not defined is a config error, as is a malformed step. Device and command names are only checked when sent (unknown ones are logged).
+* Steps run strictly in order through the same send queue as single IR sends. A failing or unknown IR step is logged and the sequence continues with the next step, so one bad step does not leave the room half switched.
+* One run per sequence at a time: a trigger while it is running is logged as `seq   "<name>" dropped (running)` and answered 2.04. An unknown `seq/<name>` target is answered 4.04.
+* Without `?a` the sequence starts in the background and 2.04 is answered at once. With `?a` (and on `/shorturl`) the reply waits for the whole sequence: 2.04 if every IR step succeeded, otherwise 5.02.
+* Log: `seq   "<name>" start`, one `ir    ...` line per IR step, `seq   "<name>" done ok|fail (<n> failed)`.
+* If the config has sequences but IR is disabled, the server logs a warning at startup and `seq/` actions fall through like any other non-IR target.
+
+Code: `src/sequences.ts` (parsing), `src/ir-actions.ts`, `src/gui.ts` (validation).
 
 ## Connecting the Remote to the Custom Server
 

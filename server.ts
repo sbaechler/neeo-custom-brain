@@ -109,10 +109,13 @@ if (process.env.NEEO_IR_CODES && process.env.NEEO_JN_URL) {
   const irCodes = await loadIrCodes(process.env.NEEO_IR_CODES);
   const irService = new IrService(irCodes, new IrSender({ baseUrl: process.env.NEEO_JN_URL }));
   irRouter = createIrRouter(irService);
-  commandHook = createIrCommandHook(irService, (l) => console.log(l));
+  commandHook = createIrCommandHook(irService, (l) => console.log(l), { sequences: guiConfig?.sequences });
   console.log(`[ir] enabled: ${Object.keys(irCodes.devices).length} devices from ${process.env.NEEO_IR_CODES}, chip at ${process.env.NEEO_JN_URL}`);
 } else {
   console.log('[ir] disabled (set NEEO_IR_CODES and NEEO_JN_URL)');
+  if (guiConfig?.sequences && Object.keys(guiConfig.sequences).length) {
+    console.warn(`[ir] WARNING: the GUI config defines ${Object.keys(guiConfig.sequences).length} sequence(s) but IR is disabled; seq/ actions will do nothing`);
+  }
 }
 
 let coap: RelayLink | undefined;

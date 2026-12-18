@@ -412,3 +412,58 @@ describe("structure vs. the stock gui_xml", () => {
     expect([...ours.top.get("version")!].sort()).toEqual([...stock.top.get("version")!].sort());
   });
 });
+
+describe("sequences in the config", () => {
+  const base = (sequences?: unknown, target = "seq/tv"): GuiConfig =>
+    ({
+      screens: [{ id: "s", title: "S", elements: [{ type: "button", text: "TV", onClick: "go" }] }],
+      actions: { go: target },
+      ...(sequences === undefined ? {} : { sequences }),
+    }) as GuiConfig;
+  const ok = ["ir/TV/POWER%20ON", "wait/5000", "ir/AV%20Receiver/INPUT"];
+
+  test("a valid sequence is accepted, and configs without sequences stay valid", () => {
+    expect(() => validateGuiConfig(base({ tv: ok }))).not.toThrow();
+    expect(() => validateGuiConfig(base(undefined, "ir/D/C"))).not.toThrow();
+    expect(() => validateGuiConfig(base({ tv: ok }, "ir/D/C"))).not.toThrow();
+    expect(() => validateGuiConfig(base({ "a_B-1": ["wait/1"], tv: ok }))).not.toThrow();
+  });
+
+  test("an action referencing an unknown sequence is an error", () => {
+    expect(() => validateGuiConfig(base(undefined))).toThrow(/unknown sequence "tv"/);
+    expect(() => validateGuiConfig(base({ other: ok }))).toThrow(/unknown sequence "tv"/);
+    expect(() => validateGuiConfig(base({ tv: ok }, "seq/tv/x"))).toThrow(/unknown sequence/);
+  });
+
+  test("malformed steps give a clear error naming sequence and step", () => {
+    expect(() => validateGuiConfig(base({ tv: ["ir/TV"] }))).toThrow(/sequence "tv": step 1.*ir\/<device>\/<command>/);
+    expect(() => validateGuiConfig(base({ tv: [...ok, "ir/%E0%A4%A/X"] }))).toThrow(/step 4/);
+    expect(() => validateGuiConfig(base({ tv: ["press/TV"] }))).toThrow(/expected ir/);
+    expect(() => validateGuiConfig(base({ tv: [5] }))).toThrow(/must be a string/);
+    expect(() => validateGuiConfig(base({ tv: "ir/TV/X" }))).toThrow(/needs 1\.\.32 steps/);
+  });
+
+  test("wait must be an integer 1..30000", () => {
+    for (const w of ["wait/0", "wait/30001", "wait/-5", "wait/1.5", "wait/abc", "wait/", "wait/1e3"]) {
+      expect(() => validateGuiConfig(base({ tv: [w] }))).toThrow(/wait needs an integer 1\.\.30000/);
+    }
+    expect(() => validateGuiConfig(base({ tv: ["wait/1", "wait/30000"] }))).not.toThrow();
+  });
+
+  test("1..32 steps and valid names", () => {
+    expect(() => validateGuiConfig(base({ tv: [] }))).toThrow(/1\.\.32 steps/);
+    expect(() => validateGuiConfig(base({ tv: Array(33).fill("wait/1") }))).toThrow(/1\.\.32 steps/);
+    expect(() => validateGuiConfig(base({ tv: Array(32).fill("wait/1") }))).not.toThrow();
+    expect(() => validateGuiConfig(base({ "bad name": ok }, "ir/D/C"))).toThrow(/sequence name/);
+    expect(() => validateGuiConfig(base({ ["x".repeat(41)]: ok }, "ir/D/C"))).toThrow(/sequence name/);
+    expect(() => validateGuiConfig(base([ok] as unknown))).toThrow(/must be an object/);
+  });
+
+  test("loadGuiConfig keeps sequences and rejects a bad one", () => {
+    const dir = mkdtempSync(join(tmpdir(), "guicfg-seq-"));
+    writeFileSync(join(dir, "ok.json"), JSON.stringify(base({ tv: ok })));
+    writeFileSync(join(dir, "bad.json"), JSON.stringify(base({ tv: ["wait/0"] })));
+    expect(loadGuiConfig(join(dir, "ok.json")).sequences).toEqual({ tv: ok });
+    expect(() => loadGuiConfig(join(dir, "bad.json"))).toThrow(GuiConfigError);
+  });
+});
